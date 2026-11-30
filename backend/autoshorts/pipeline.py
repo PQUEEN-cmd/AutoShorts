@@ -147,6 +147,9 @@ def _process_video(ctx: JobContext, p: dict) -> None:
                      width=pr.width, height=pr.height, fps=pr.fps, title=video.title or path.stem,
                      description=video.description, channel=video.channel, view_count=video.view_count)
 
+    from .gaming import is_gaming
+
+    gaming = is_gaming(src)
     # 2. Transcribe (on-device Whisper)
     wav = work / "audio16k.wav"
     if not wav.exists():
@@ -156,7 +159,7 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         _set(vid, status="transcribing")
         from .understand.transcribe import diarize, transcribe
 
-        lang = None if (src.language or "auto") == "auto" else src.language
+        lang = "th" if gaming and (src.language or "auto") == "auto" else (None if (src.language or "auto") == "auto" else src.language)
         data = transcribe(wav, transcript_path, language=lang, progress=stage("transcribing", 0.2, 0.5))
         data = diarize(wav, data)
         from .understand import punctuate
@@ -172,10 +175,10 @@ def _process_video(ctx: JobContext, p: dict) -> None:
 
             data["words"] = romanise_words(data["words"])
             data["sentences"] = build_sentences(data["words"])
-        transcript_path.write_text(json.dumps(data, ensure_ascii=False))
+        transcript_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     else:
-        data = json.loads(transcript_path.read_text())
+        data = json.loads(transcript_path.read_text(encoding="utf-8"))
         from .understand import punctuate
         from .understand.transcribe import build_sentences
 
@@ -183,10 +186,10 @@ def _process_video(ctx: JobContext, p: dict) -> None:
             _set(vid, status="analyzing", stage_message="restoring sentences")
             data["words"] = punctuate.restore(data["words"], progress=stage("restoring sentences", 0.5, 0.55))
         data["sentences"] = build_sentences(data["words"])     # re-split with the latest rules
-        transcript_path.write_text(json.dumps(data, ensure_ascii=False))
+        transcript_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     if len(data.get("words", [])) < 40:
-        _set(vid, status="skipped", error="almost no speech found")
+        _set(vid, status="skipped", error="Gaming V0.1 requires speech; visual-only mining is not implemented" if gaming else "almost no speech found")
         return
 
     # 3. Understand
@@ -208,7 +211,7 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         return
 
     # 5. Precise word timing for the chosen clips (captions on the word, cuts between syllables)
-    if settings.get("forced_alignment"):
+    if settings.get("forced_alignment") and (video.language or "en").startswith("en"):
         ctx.progress(0.96, "aligning words precisely")
         try:
             from .understand.align import align_ranges
@@ -273,7 +276,7 @@ def render_one(clip: Clip, moment: Moment, video: Video, src: Source, spec, ctx:
     except Exception as exc:
         clip.status, clip.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
         return save(clip)
-    words = json.loads(Path(video.transcript_path).read_text())["words"]
+    words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
     passed, results, fits = quality.run(base, stats, m, src, words)
     # The final (text burned in) file is made on approval; until then the dashboard previews base + live text.
     out.unlink(missing_ok=True)
@@ -348,7 +351,9 @@ def _finish_video_if_done(video_id: int) -> None:
     _set(video_id, status="ready", progress=1.0, stage_message=f"{len(clips)} clips, {passed} passed checks")
     with session() as s:
         src = s.get(Source, video.source_id)
-    if src and src.auto_publish and not settings.get("automation_paused"):
+    from .gaming import is_gaming
+
+    if src and src.auto_publish and not is_gaming(src) and not settings.get("automation_paused"):
         _auto_publish(src, clips)
     events.emit("clips_ready", f"{passed} clips ready for review",
                 f"“{video.title[:70]}”: {len(clips)} generated, {passed} passed quality checks",

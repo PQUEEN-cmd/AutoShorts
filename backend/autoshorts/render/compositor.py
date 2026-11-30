@@ -232,7 +232,7 @@ def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, 
 def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: float,
                  progress: Callable[[float, str], None]) -> Master:
     t0 = time.time()
-    transcript = json.loads(Path(video.transcript_path).read_text())
+    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
     words = transcript["words"]
     fps = float(settings.get("fps") or 30)
     pr = probe(video.file_path)
@@ -355,9 +355,16 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     t_start = time.time()
     progress = progress or (lambda f, m="": None)
     quality = quality or ("final" if burn else "draft")
-    transcript = json.loads(Path(video.transcript_path).read_text())
+    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
     words = transcript["words"]
 
+    from ..gaming import build_gaming_edl, is_gaming
+
+    gaming = is_gaming(src)
+    if gaming:
+        spec.layout = "fit"
+        spec.opening = "straight"
+        spec.length = "full"
     start, end = moment.start_s, moment.end_s
     if spec.length == "tight" and moment.tight_start_s is not None:
         start, end = moment.tight_start_s, moment.tight_end_s or end
@@ -366,6 +373,9 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
         # The editor's virtual cut (reordered / trimmed / cut sections), already jump-cut.
         edl = E.from_ranges(words, ranges)
         spec.opening = "straight"
+    elif gaming:
+        duration = float(transcript["duration"])
+        edl = build_gaming_edl(words, max(0.0, start), min(end, duration), duration)
     else:
         edl = E.build(words, start, end, jump_cuts=bool(settings.get("jump_cuts")),
                       max_pause=float(settings.get("max_pause_s")), cold_open=cold, alt_zoom=1.0,
@@ -390,7 +400,7 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     model = _cached_plan(moment, edl, spec, src, video.language or "en")
     hook_s = float(settings.get("hook_seconds"))
     try:
-        stress_list = json.loads(Path(video.timeline_path).read_text()).get("stress") or []
+        stress_list = json.loads(Path(video.timeline_path).read_text(encoding="utf-8")).get("stress") or []
     except (OSError, ValueError):
         stress_list = []
     tl = P.schedule(edl, model, emphasis_words=moment.emphasis or [], emoji_map=moment.emoji or {},
@@ -674,7 +684,7 @@ def _load_art(video: Video) -> np.ndarray | None:
 
 def _energy_lookup(video: Video):
     try:
-        tl = json.loads(Path(video.timeline_path).read_text())
+        tl = json.loads(Path(video.timeline_path).read_text(encoding="utf-8"))
         e = np.array(tl["energy"], dtype=np.float32)
         lo, hi = np.percentile(e, 20), np.percentile(e, 99)
         return (np.clip((e - lo) / max(1e-3, hi - lo), 0, 1), tl.get("hop", 0.1))

@@ -1,6 +1,8 @@
+from types import SimpleNamespace
+
 import pytest
 
-from autoshorts.gaming import GamingSettings, build_gaming_edl
+from autoshorts.gaming import GamingSettings, build_gaming_edl, is_gaming
 
 
 def test_preserves_silence_and_visual_tail():
@@ -27,3 +29,9 @@ def test_safe_defaults():
     assert settings.preserve_pauses
     assert not settings.censor_profanity
     assert not settings.auto_publish
+
+
+def test_mode_is_opt_in():
+    assert is_gaming(SimpleNamespace(niche="gaming"))
+    assert not is_gaming(SimpleNamespace(niche="podcast"))
+    assert not is_gaming(None)

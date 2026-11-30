@@ -22,6 +22,7 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
   const [credit, setCredit] = useState("");
   const [niche, setNiche] = useState("");
   const [hinglish, setHinglish] = useState(false);
+  const [gaming, setGaming] = useState(false);
   const [auto, setAuto] = useState(false);
   const [top, setTop] = useState(3);
   const [pages, setPages] = useState<number[]>([]);
@@ -36,8 +37,8 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
     setBusy(true);
     try {
       await api.post("/quick", {
-        url, rights_type: rights, attest, proof_url: proof, credit_text: credit, niche,
-        caption_script: hinglish ? "latin" : "native", accounts: pages, auto_publish: auto, auto_publish_top: top,
+        url, rights_type: rights, attest, proof_url: proof, credit_text: credit, niche: gaming ? "gaming" : niche, language: gaming ? "th" : "auto",
+        caption_script: !gaming && hinglish ? "latin" : "native", accounts: pages, auto_publish: !gaming && auto, auto_publish_top: top,
       });
       toast("ok", "Queued. Clips will appear in Review as they're ready.");
       setUrl("");
@@ -64,6 +65,10 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
         </button>
       </div>
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line bg-raised/50 px-5 py-3 text-sm">
+        <select className="input !w-auto !py-1.5" aria-label="Editing mode" value={gaming ? "gaming" : "standard"} onChange={(e) => { setGaming(e.target.value === "gaming"); setAuto(false); }}>
+          <option value="standard">Standard / Podcast</option><option value="gaming">Gaming (ไทย) — experimental</option>
+        </select>
+        {gaming && <span className="text-xs text-mute">Thai speech, full game frame, manual review. Visual-only detection is not available yet.</span>}
         <select className="input !w-auto !py-1.5" value={rights} onChange={(e) => setRights(e.target.value)} aria-label="Rights">
           {RIGHTS.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
         </select>
@@ -86,7 +91,7 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
             <input className="input" value={niche} onChange={(e) => setNiche(e.target.value)} placeholder="business, fitness…" /></label>
           {more && (
             <>
-              <div className="flex items-end md:col-span-2"><Toggle checked={auto} onChange={setAuto} label={<span>Hands-off: post the best {top} clips automatically</span>} /></div>
+              <div className="flex items-end md:col-span-2"><Toggle checked={!gaming && auto} onChange={(v) => setAuto(!gaming && v)} label={<span>Hands-off: post the best {top} clips automatically</span>} /></div>
               <label><span className="label">Clips to auto-post</span>
                 <input type="number" min={1} max={10} className="input" value={top} onChange={(e) => setTop(Number(e.target.value))} /></label>
               <div className="md:col-span-2">

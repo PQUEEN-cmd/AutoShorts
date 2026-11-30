@@ -52,7 +52,8 @@ def _mlx_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict
     # A punctuated prompt keeps Whisper writing punctuation on fast, run-on speech.
     kwargs = dict(path_or_hf_repo=model, word_timestamps=True, verbose=None, language=language,
                   condition_on_previous_text=False,
-                  initial_prompt="Hello, and welcome back. Today we're talking about it. Right? Yes! Let's go.")
+                  initial_prompt=("พูดภาษาไทยตามเสียงจริง รวมคำอุทานและคำภาษาอังกฤษ" if language == "th" else
+                                  "Hello, and welcome back. Today we're talking about it. Right? Yes! Let's go."))
     params = inspect.signature(mlx_whisper.transcribe).parameters
     if "hallucination_silence_threshold" in params:
         kwargs["hallucination_silence_threshold"] = 2.0
@@ -169,7 +170,7 @@ def transcribe(wav_path: str | Path, out_path: str | Path, language: str | None 
     _drop_repetition_loops(words)
     data = {"language": detected or "en", "duration": len(audio) / sr, "words": words,
             "sentences": build_sentences(words)}
-    Path(out_path).write_text(json.dumps(data, ensure_ascii=False))
+    Path(out_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     _release()
     if progress:
         progress(1.0, f"transcribed {len(words)} words")

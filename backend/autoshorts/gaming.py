@@ -1,8 +1,12 @@
-"""Opt-in gaming primitives; not yet wired into the clip pipeline."""
-from dataclasses import dataclass
+"""Opt-in gaming mode helpers."""
 import math
+from dataclasses import dataclass
 
 from .render.edl import from_ranges
+
+
+def is_gaming(source) -> bool:
+    return (getattr(source, "niche", "") or "").strip().lower() == "gaming"
 
 
 @dataclass(frozen=True)

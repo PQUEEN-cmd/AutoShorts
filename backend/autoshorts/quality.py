@@ -14,6 +14,9 @@ def _check(name: str, passed: bool, detail: str, blocking: bool = True) -> dict:
 
 
 def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[dict]) -> tuple[bool, list[dict], dict]:
+    from .gaming import is_gaming
+
+    gaming = is_gaming(src)
     results: list[dict] = []
     try:
         pr = probe(path)
@@ -72,12 +75,12 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     hook_ok = first is not None and first <= 1.2 and (hook_score >= 5 or strong_open or not moment.scores)
     results.append(_check("hook_in_first_3s", hook_ok,
                           f"speech at {first if first is None else round(first, 2)}s, hook overlay "
-                          f"{'on' if stats.get('hook_until') else 'off'}, hook score {hook_score:.0f}/10"))
+                          f"{'on' if stats.get('hook_until') else 'off'}, hook score {hook_score:.0f}/10", blocking=not gaming))
 
     gaps = [b[2] - a[3] for a, b in zip(ow, ow[1:])]
     max_gap = max(gaps) if gaps else 0
     results.append(_check("no_dead_air", max_gap <= 1.5, f"longest silence {max_gap:.2f}s",
-                          blocking=bool(settings.get("jump_cuts"))))
+                          blocking=not gaming and bool(settings.get("jump_cuts"))))
 
     passed = all(r["passed"] for r in results if r["blocking"])
     return passed, results, fits

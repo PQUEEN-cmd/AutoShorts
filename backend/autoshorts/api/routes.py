@@ -351,7 +351,7 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
                       proof_url=body.proof_url, proof_notes=proof_notes, allowed_platforms=body.platforms,
                       credit_text=body.credit_text or (meta.get("channel") or ""), credit_link=body.credit_link,
                       niche=body.niche, language=body.language, caption_script=body.caption_script, watch=False,
-                      auto_ingest=False, auto_publish=body.auto_publish, auto_publish_top=body.auto_publish_top,
+                      auto_ingest=False, auto_publish=body.auto_publish and body.niche.strip().lower() != "gaming", auto_publish_top=body.auto_publish_top,
                       cta_keyword=body.cta_keyword.strip(),
                       target_accounts=body.accounts), s)
     video = save(Video(source_id=src.id, external_id=meta.get("id") or (f"file:{local}" if is_file else url),
@@ -432,7 +432,7 @@ def video_transcript(vid: int, q: str = "", s: Session = Depends(get_session)):
     v = s.get(Video, vid)
     if not v or not v.timeline_path:
         raise HTTPException(404, "Not transcribed yet")
-    tl = json.loads(Path(v.timeline_path).read_text())
+    tl = json.loads(Path(v.timeline_path).read_text(encoding="utf-8"))
     sents = tl["sentences"]
     if q:
         sents = [x for x in sents if q.lower() in x["text"].lower()]
@@ -573,7 +573,7 @@ def custom_moment(video_id: int = Body(...), start: float = Body(...), end: floa
     if not v or not v.transcript_path:
         raise HTTPException(404)
     rights.require(s.get(Source, v.source_id))
-    tl = json.loads(Path(v.timeline_path).read_text())
+    tl = json.loads(Path(v.timeline_path).read_text(encoding="utf-8"))
     text = " ".join(x["text"] for x in tl["sentences"] if x["s"] >= start - 0.1 and x["e"] <= end + 0.1)
     m = save(Moment(video_id=video_id, start_s=start, end_s=end, text=text, title=hook or text[:60],
                     hooks=[{"text": hook or text[:60], "style": "bold_claim"}], status="selected",

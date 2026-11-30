@@ -224,8 +224,11 @@ def weighted(scores: MomentScore, weights: dict[str, float]) -> float:
 
 
 def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> list[Moment]:
-    timeline = json.loads(Path(video.timeline_path).read_text())
-    transcript = json.loads(Path(video.transcript_path).read_text())
+    timeline = json.loads(Path(video.timeline_path).read_text(encoding="utf-8"))
+    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
+    from ..gaming import is_gaming
+
+    gaming = is_gaming(src)
     sents = timeline["sentences"]
     if len(sents) < 3:
         return []
@@ -279,7 +282,7 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
     for i, (w, res, final) in enumerate(scored):
         if len(chosen) >= keep_n:
             break
-        if final < min_final and len(chosen) >= 2:
+        if final < min_final and (gaming or len(chosen) >= 2):
             continue
         if res.hook < 4 and len(near_miss) >= 4:
             continue
@@ -304,7 +307,7 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
 
     # Never leave a video empty: if the strict pass found fewer than two clips, use the best near-misses
     # (clips the editor said make sense, but that were a little long, loose or slow to hook).
-    if len(chosen) < 2 and near_miss:
+    if not gaming and len(chosen) < 2 and near_miss:
         for _, w, res, final, edit_ in sorted(near_miss, key=lambda x: -x[0]):
             if len(chosen) >= max(2, min(keep_n, 3)):
                 break
@@ -383,6 +386,8 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
 def _creative_language(video: Video, src: Source) -> str:
     from ..understand.transcribe import allowed_language
 
+    if (video.language or "").lower() == "th":
+        return "th"
     lang = allowed_language((video.language or "en").lower())
     if lang == "hi":
         return "hinglish" if src.caption_script == "latin" else "hindi_devanagari"

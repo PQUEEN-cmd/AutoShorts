@@ -41,7 +41,7 @@ FONT_MAP = {
     "NewYork-Bold": (["New York", "Georgia", "Noto Serif"], 700, False),
 }
 # Tried after the main family, glyph by glyph: Devanagari, then colour emoji, then anything.
-FALLBACK_FAMILIES = ["Noto Sans Devanagari", "Nirmala UI", "Kohinoor Devanagari", "Mangal",
+FALLBACK_FAMILIES = ["Noto Sans Thai", "Leelawadee UI", "Tahoma", "Noto Sans Devanagari", "Nirmala UI", "Kohinoor Devanagari", "Mangal",
                      "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Segoe UI Symbol", "DejaVu Sans"]
 
 
@@ -87,6 +87,7 @@ def ensure_fonts() -> list[Path]:
 
 # System fonts that cover what the open fonts don't (colour emoji, Devanagari), per OS.
 SYSTEM_FALLBACK_FILES = [
+    "C:/Windows/Fonts/leelawdb.ttf", "C:/Windows/Fonts/leelawad.ttf", "C:/Windows/Fonts/tahoma.ttf",
     "C:/Windows/Fonts/seguiemj.ttf", "C:/Windows/Fonts/Nirmala.ttc", "C:/Windows/Fonts/NirmalaB.ttc",
     "C:/Windows/Fonts/seguisym.ttf", "C:/Windows/Fonts/arialbd.ttf",
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", "/usr/share/fonts/noto/NotoColorEmoji.ttf",

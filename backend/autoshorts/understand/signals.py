@@ -160,7 +160,7 @@ def build_timeline(wav_path: str | Path, transcript: dict, out_path: str | Path)
         "language": transcript.get("language"),
         "stress": word_stress(audio, sr, words, sentences),
     }
-    Path(out_path).write_text(json.dumps(timeline, ensure_ascii=False))
+    Path(out_path).write_text(json.dumps(timeline, ensure_ascii=False), encoding="utf-8")
     return timeline
 
 
