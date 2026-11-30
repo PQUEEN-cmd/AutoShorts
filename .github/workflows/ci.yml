@@ -2,11 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, development/ai-comedy-v0.1]
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -27,6 +27,8 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+        working-directory: frontend
+      - run: npm test
         working-directory: frontend
       - run: npx tsc --noEmit -p .
         working-directory: frontend
@@ -69,6 +71,24 @@ jobs:
       - name: Run tests
         working-directory: backend
         run: python -m pytest -q -rs
+
+      - name: Measure both render paths on a software encoder
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ffmpeg -v error -f lavfi -i "testsrc2=size=640x360:rate=30:duration=5" -f lavfi -i "sine=frequency=660:duration=5" -ac 2 -c:v libx264 -c:a aac -shortest "$RUNNER_TEMP/render-source.mp4"
+          python -m autoshorts.benchmark "$RUNNER_TEMP/render-source.mp4" --stage render --seconds 3 --repeat 3 --encoder x264 --output "$RUNNER_TEMP/render-x264.json"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: render-trial-x264
+          path: ${{ runner.temp }}/render-x264.json
+          retention-days: 7
+      - name: Check draft route and final audiovisual parity
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python -c "import json,sys; r=json.load(open(sys.argv[1], encoding='utf-8')); sys.exit(0 if r['measured_graph'] and r['same_encoders'] and r['quality_checks_pass'] else 1)" "$RUNNER_TEMP/render-x264.json"
 
   docker:
     name: Docker image
