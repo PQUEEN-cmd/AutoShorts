@@ -187,7 +187,7 @@ export function Columns({ data, height = 120, format = (v) => String(v) }: { dat
 /** Where in the episode each clip came from, over the episode's audio energy. */
 export function EpisodeTimeline({ duration, energy, hop, moments, laughs = [] }: {
   duration: number; energy: number[]; hop: number; laughs?: number[];
-  moments: { id: number; start_s: number; end_s: number; title: string; final_score: number }[];
+  moments: { id: number; start_s: number; end_s: number; title: string; final_score: number; meta?: { visual_candidate?: boolean } }[];
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const W = 1000, H = 90;
@@ -212,7 +212,7 @@ export function EpisodeTimeline({ duration, energy, hop, moments, laughs = [] }:
         <div className="pointer-events-none absolute top-0 rounded-lg border border-line bg-raised px-2.5 py-1.5 text-xs shadow-lg"
           style={{ left: `min(calc(${(x(moments[hover].start_s) / W) * 100}% + 4px), calc(100% - 220px))` }}>
           <div className="font-medium">{moments[hover].title}</div>
-          <div className="text-mute">{fmt(moments[hover].start_s)}–{fmt(moments[hover].end_s)} · score {moments[hover].final_score.toFixed(1)}</div>
+          <div className="text-mute">{fmt(moments[hover].start_s)}–{fmt(moments[hover].end_s)} · {moments[hover].meta?.visual_candidate ? "รอรีวิวความตลก" : `score ${moments[hover].final_score.toFixed(1)}`}</div>
         </div>
       )}
       <p className="mt-1 text-[11px] text-mute">Blue = clips · line = loudness · orange ticks = laughter</p>

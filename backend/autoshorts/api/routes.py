@@ -8,15 +8,18 @@ import secrets
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import update
+from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, col, select
 
 from .. import config, rights, settings
 from ..db import get_session, save
+from ..gaming import is_gaming
 from ..jobs.queue import cancel as cancel_job
 from ..jobs.queue import enqueue
 from ..media import probe
@@ -33,6 +36,7 @@ from ..models import (
     Moment,
     Post,
     Source,
+    StyleReview,
     Video,
     utcnow,
 )
@@ -286,6 +290,7 @@ class QuickIn(BaseModel):
     auto_publish_top: int = 3
     cta_keyword: str = ""
     preset: str = ""
+    render_mode: Literal["batch", "manual"] = "batch"
 
 
 def _quick_meta(url: str) -> dict:
@@ -329,6 +334,8 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
         raise HTTPException(400, "Confirm that you own this video or have permission to clip it")
     if body.rights_type not in RIGHTS_TYPES:
         raise HTTPException(400, "Unknown rights type")
+    if body.render_mode == "manual" and body.auto_publish:
+        raise HTTPException(422, "Manual review requires selecting clips before rendering")
     local = Path(url).expanduser()
     is_file = local.exists()
     if is_file:
@@ -337,6 +344,7 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
                                           col(Video.status).notin_(("deleted", "canceled", "failed")))).first()
     if existing:
         if existing.status in ("discovered", "skipped"):
+            existing.render_mode = body.render_mode
             existing.status = "queued"
             save(existing, s)
             enqueue("process_video", {"video_id": existing.id}, priority=10, dedupe_key=f"process:{existing.id}")
@@ -351,14 +359,14 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
                       proof_url=body.proof_url, proof_notes=proof_notes, allowed_platforms=body.platforms,
                       credit_text=body.credit_text or (meta.get("channel") or ""), credit_link=body.credit_link,
                       niche=body.niche, language=body.language, caption_script=body.caption_script, watch=False,
-                      auto_ingest=False, auto_publish=body.auto_publish, auto_publish_top=body.auto_publish_top,
+                      auto_ingest=False, auto_publish=body.auto_publish and body.niche.strip().lower() != "gaming", auto_publish_top=body.auto_publish_top,
                       cta_keyword=body.cta_keyword.strip(),
                       target_accounts=body.accounts), s)
     video = save(Video(source_id=src.id, external_id=meta.get("id") or (f"file:{local}" if is_file else url),
                        url=str(local) if is_file else url, title=meta.get("title") or local.stem,
                        channel=meta.get("channel", ""), thumbnail=meta.get("thumbnail", ""),
                        duration_s=float(meta.get("duration") or 0), view_count=int(meta.get("views") or 0),
-                       status="queued"), s)
+                       status="queued", render_mode=body.render_mode), s)
     enqueue("process_video", {"video_id": video.id}, priority=10, dedupe_key=f"process:{video.id}")
     return {"source": _source_out(src, s), "video": _video_out(video, s)}
 
@@ -422,8 +430,12 @@ def get_video(vid: int, s: Session = Depends(get_session)):
     if not v:
         raise HTTPException(404)
     d = _video_out(v, s, detail=True)
-    d["moments"] = [dump(m) for m in s.exec(select(Moment).where(Moment.video_id == vid)
-                                            .order_by(col(Moment.final_score).desc())).all()]
+    d["gaming"] = is_gaming(s.get(Source, v.source_id))
+    moments = s.exec(select(Moment).where(Moment.video_id == vid).order_by(col(Moment.final_score).desc())).all()
+    pending = set()
+    if v.render_mode == "manual" and any(m.status == "queued" for m in moments):
+        pending = {j.payload.get("moment_id") for j in _video_jobs(s, vid) if j.kind == "render_moment"}
+    d["moments"] = [{**dump(m), "render_pending": m.id in pending} for m in moments]
     return d
 
 
@@ -432,7 +444,7 @@ def video_transcript(vid: int, q: str = "", s: Session = Depends(get_session)):
     v = s.get(Video, vid)
     if not v or not v.timeline_path:
         raise HTTPException(404, "Not transcribed yet")
-    tl = json.loads(Path(v.timeline_path).read_text())
+    tl = json.loads(Path(v.timeline_path).read_text(encoding="utf-8"))
     sents = tl["sentences"]
     if q:
         sents = [x for x in sents if q.lower() in x["text"].lower()]
@@ -565,6 +577,72 @@ def delete_video(vid: int, s: Session = Depends(get_session)):
     return {"ok": True}
 
 
+@router.get("/videos/{vid}/source")
+def preview_source(vid: int, s: Session = Depends(get_session)):
+    v = s.get(Video, vid)
+    if v is None or not v.file_path or v.source_deleted or v.status == "deleted":
+        raise HTTPException(404, "Source media unavailable")
+    rights.require(s.get(Source, v.source_id))
+    path = Path(v.file_path).resolve()
+    if not path.is_relative_to(config.paths().library.resolve()) or not path.is_file():
+        raise HTTPException(404, "Source media unavailable")
+    return FileResponse(path, headers={"Cache-Control": "private, no-cache"})
+
+
+def _preview_moment(mid: int, s: Session):
+    m = s.get(Moment, mid)
+    v = s.get(Video, m.video_id) if m else None
+    if not m or not v or v.status in ("deleted", "canceled"):
+        raise HTTPException(404)
+    if v.render_mode != "manual" or not (m.meta or {}).get("preview_spec"):
+        raise HTTPException(409, "No source preview for this moment")
+    src = s.get(Source, v.source_id)
+    rights.require(src)
+    return m, v, src
+
+
+@router.get("/moments/{mid}/preview")
+def moment_preview(mid: int, s: Session = Depends(get_session)):
+    from ..render.compositor import RenderSpec, edit_decisions
+
+    m, v, src = _preview_moment(mid, s)
+    spec = RenderSpec(**m.meta["preview_spec"])
+    if not v.transcript_path or not Path(v.transcript_path).is_file():
+        raise HTTPException(409, "Source transcript unavailable")
+    transcript = json.loads(Path(v.transcript_path).read_text(encoding="utf-8"))
+    edl = edit_decisions(transcript, m, spec, is_gaming(src))
+    prefs = settings.all_settings()
+    hook = spec.hook_text
+    return {"source_url": f"/api/videos/{v.id}/source", "segments": edl.to_json(),
+            "words": [[w.index, w.text, w.start, w.end, w.prob] for w in edl.words],
+            "overlay": {"duration": edl.duration, "fps": prefs["fps"], "brand": prefs["brand_color"],
+                        "caption_style": spec.caption_style, "caption_font": prefs["caption_font"],
+                        "caption_y_track": [[0, 0.71 if is_gaming(src) else 0.68, "source"]],
+                        "hook": hook, "hook_seconds": prefs["hook_seconds"] if hook else 0,
+                        "hook_style": prefs["hook_style"], "headline": "", "credit": src.credit_text,
+                        "credit_link": src.credit_link, "cta": "", "cta_keyword": src.cta_keyword,
+                        "progress_bar": prefs["progress_bar"], "end_card": False, "emphasis": [],
+                        "emoji": [], "panels": [], "key_words": m.emphasis or []}}
+
+
+@router.post("/moments/{mid}/render")
+def select_preview(mid: int, s: Session = Depends(get_session)):
+    m, v, _ = _preview_moment(mid, s)
+    if m.status == "rendered":
+        return {"status": m.status}
+    changed = s.execute(update(Moment).where(col(Moment.id) == mid,
+                        col(Moment.status).in_(("preview", "queued", "failed"))).values(status="queued"))
+    if not changed.rowcount:
+        s.refresh(m)
+        return {"status": m.status}
+    enqueue("render_moment", {"moment_id": mid, "studio_run_id": m.meta.get("studio_run_id")},
+            priority=8, dedupe_key=f"render:{mid}", db=s)
+    v.status, v.stage_message = "rendering", "Selected clip queued for rendering"
+    s.add(v)
+    s.commit()
+    return {"status": "queued"}
+
+
 @router.post("/moments/custom")
 def custom_moment(video_id: int = Body(...), start: float = Body(...), end: float = Body(...),
                   hook: str = Body(""), s: Session = Depends(get_session)):
@@ -573,7 +651,7 @@ def custom_moment(video_id: int = Body(...), start: float = Body(...), end: floa
     if not v or not v.transcript_path:
         raise HTTPException(404)
     rights.require(s.get(Source, v.source_id))
-    tl = json.loads(Path(v.timeline_path).read_text())
+    tl = json.loads(Path(v.timeline_path).read_text(encoding="utf-8"))
     text = " ".join(x["text"] for x in tl["sentences"] if x["s"] >= start - 0.1 and x["e"] <= end + 0.1)
     m = save(Moment(video_id=video_id, start_s=start, end_s=end, text=text, title=hook or text[:60],
                     hooks=[{"text": hook or text[:60], "style": "bold_claim"}], status="selected",
@@ -584,7 +662,7 @@ def custom_moment(video_id: int = Body(...), start: float = Body(...), end: floa
 
 # ---------------------------------------------------------------- clips (review queue)
 
-def _clip_out(c: Clip, s: Session) -> dict:
+def _clip_out(c: Clip, s: Session, verdicts: dict | None = None) -> dict:
     d = dump(c)
     d["url"] = media_url(c.file_path)
     base = (c.meta or {}).get("base_path")
@@ -601,6 +679,10 @@ def _clip_out(c: Clip, s: Session) -> dict:
     v = s.get(Video, c.video_id)
     m = s.get(Moment, c.moment_id)
     d["rights"] = rights.badge(src)
+    d["gaming"] = is_gaming(src)
+    if d["gaming"]:
+        d["style_verdict"] = (verdicts.get(c.id) if verdicts is not None else
+                              s.exec(select(StyleReview.verdict).where(StyleReview.clip_id == c.id)).first())
     d["source_name"] = src.name if src else ""
     d["video_title"] = v.title if v else ""
     d["faceless"] = bool(m and (m.meta or {}).get("faceless"))
@@ -616,6 +698,55 @@ def _clip_out(c: Clip, s: Session) -> dict:
     return d
 
 
+class StyleVerdict(BaseModel):
+    verdict: Literal["use", "recut", "not_funny"]
+    active_seconds: float = Field(ge=0, allow_inf_nan=False)
+
+
+def _review_edits(meta: dict) -> dict:
+    trim = meta.get("trim") or {}
+    return {"start_delta_s": trim.get("start", 0), "end_delta_s": trim.get("end", 0),
+            "cut_ranges": meta.get("cut") or []}
+
+
+@router.put("/clips/{cid}/style-review")
+def style_review(cid: int, body: StyleVerdict, s: Session = Depends(get_session)):
+    clip = s.get(Clip, cid)
+    if clip is None:
+        raise HTTPException(404)
+    if not is_gaming(s.get(Source, clip.source_id)):
+        raise HTTPException(422, "Style reviews apply to gaming clips")
+    moment = s.get(Moment, clip.moment_id)
+    values = dict(verdict=body.verdict, active_seconds=body.active_seconds,
+                  reviewed_at=utcnow(), edits=_review_edits(clip.meta or {}))
+    stmt = insert(StyleReview).values(clip_id=cid, video_id=clip.video_id, variant=clip.variant,
+                                     original_start_s=moment.start_s if moment else clip.start_s,
+                                     original_end_s=moment.end_s if moment else clip.end_s, **values)
+    s.execute(stmt.on_conflict_do_update(index_elements=["clip_id"], set_=values))
+    s.commit()
+    return {"verdict": body.verdict}
+
+
+@router.get("/videos/{vid}/studio")
+def video_studio(vid: int, s: Session = Depends(get_session)):
+    from ..studio_metrics import report
+
+    if s.get(Video, vid) is None:
+        raise HTTPException(404)
+    reviews = s.exec(select(StyleReview).where(StyleReview.video_id == vid).order_by(StyleReview.id)).all()
+    top = s.exec(select(Moment).where(Moment.video_id == vid)
+                 .order_by(col(Moment.final_score).desc(), Moment.id).limit(5)).all()
+    top_ids = [m.id for m in top]
+    clips = s.exec(select(Clip).where(Clip.video_id == vid)).all()
+    use_ids = {r.clip_id for r in reviews if r.verdict == "use"}
+    usable = {c.moment_id for c in clips if c.id in use_ids}
+    total_review_s = sum(r.active_seconds for r in reviews)
+    n_use = sum(r.verdict == "use" for r in reviews)
+    return {"performance": report(vid, s), "reviews": [dump(r) for r in reviews],
+            "top_count": len(top_ids), "top_use": len(usable.intersection(top_ids)),
+            "review_s_per_use": total_review_s / n_use if n_use else None}
+
+
 @router.get("/clips")
 def list_clips(status: str | None = "review", video_id: int | None = None, limit: int = 200,
                s: Session = Depends(get_session)):
@@ -625,7 +756,10 @@ def list_clips(status: str | None = "review", video_id: int | None = None, limit
     if video_id:
         q = q.where(Clip.video_id == video_id)
     q = q.order_by(col(Clip.predicted_score).desc(), col(Clip.id).desc()).limit(limit)
-    return [_clip_out(c, s) for c in s.exec(q).all()]
+    clips = s.exec(q).all()
+    ids = [c.id for c in clips]
+    verdicts = dict(s.exec(select(StyleReview.clip_id, StyleReview.verdict).where(col(StyleReview.clip_id).in_(ids))).all())
+    return [_clip_out(c, s, verdicts) for c in clips]
 
 
 @router.get("/clips/{cid}")
@@ -708,6 +842,11 @@ def edit_clip(cid: int, body: ClipEdit, s: Session = Depends(get_session)):
         meta["instagram_caption"] = body.instagram_caption
     meta["overlay"] = ov
     c.meta = meta
+    if body.trim_start is not None or body.trim_end is not None or body.cut is not None:
+        review = s.exec(select(StyleReview).where(StyleReview.clip_id == cid)).first()
+        if review:
+            review.edits = _review_edits(meta)
+            s.add(review)
     save(c, s)
     if needs_render and body.rerender:
         c.status = "rendering"

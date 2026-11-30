@@ -19,7 +19,7 @@ class Ends(BaseModel):
     ends: list[int] = Field(description="numbers of the words that end a sentence or complete thought")
 
 
-SYSTEM = ("You restore sentence boundaries in a raw speech transcript (Hindi, English or Hinglish). "
+SYSTEM = ("You restore sentence boundaries in a raw speech transcript (Thai, Hindi, English or Hinglish). "
           "Mark the word that ends each complete sentence or thought. Typical sentences are 6-25 words.")
 
 

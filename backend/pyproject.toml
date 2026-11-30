@@ -64,6 +64,7 @@ all = ["autoshorts[faceless,drive,mcp]"]
 
 [project.scripts]
 autoshorts = "autoshorts.cli:app"
+ai-comedy-benchmark = "autoshorts.benchmark:main"
 
 [tool.setuptools.packages.find]
 include = ["autoshorts*"]

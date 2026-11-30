@@ -323,6 +323,9 @@ def _key_word(text: str, prefer: set[str] | None = None) -> str:
     return max(content, key=len) if content else ""
 
 
+FIT_BACKGROUND_LUT = (np.arange(256, dtype=np.float32) * 0.55).astype(np.uint8)
+
+
 def fit_frame(src: np.ndarray, out_w: int = W, out_h: int = H, y_center: float = 0.46) -> np.ndarray:
     """Full source frame over a blurred, zoomed copy of itself."""
     sh, sw = src.shape[:2]
@@ -331,7 +334,7 @@ def fit_frame(src: np.ndarray, out_w: int = W, out_h: int = H, y_center: float =
     small = cv2.GaussianBlur(small, (0, 0), 4)
     bg = cv2.resize(small, (int(sw * scale_bg), int(sh * scale_bg)), interpolation=cv2.INTER_LINEAR)
     by, bx = (bg.shape[0] - out_h) // 2, (bg.shape[1] - out_w) // 2
-    out = (bg[by:by + out_h, bx:bx + out_w].astype(np.float32) * 0.55).astype(np.uint8)
+    out = cv2.LUT(bg[by:by + out_h, bx:bx + out_w], FIT_BACKGROUND_LUT)
     fg_w = out_w
     fg_h = int(sh * fg_w / sw)
     if fg_h > out_h * 0.7:

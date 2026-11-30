@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from pathlib import Path
+from unicodedata import category
 
 from sqlmodel import select
 
@@ -59,14 +60,18 @@ def _heuristic_scores(w: cand.Window) -> MomentScore:
         best_start=w.s0, best_end=w.s1, hook_style="bold_claim", reason="heuristic score (local LLM unavailable)")
 
 
-def _template_creative(sents: list[dict], w: cand.Window, keywords: list[str]) -> Creative:
+def _template_creative(sents: list[dict], w: cand.Window, keywords: list[str], *, thai_gaming: bool = False) -> Creative:
     first = sents[w.s0]["text"]
     words = first.split()
     short = " ".join(words[:8]).rstrip(",.;:") + ("…" if len(words) > 8 else "")
     top = [k for k in keywords[:6]]
+    strongest = max(range(w.s0, w.s1 + 1), key=lambda i: sents[i].get("peak", 0))
+    if thai_gaming:
+        return Creative(hooks=[Hook(text=short, style="bold_claim")], title=short, youtube_title=short[:80],
+                        youtube_description=first[:200], tags=top, instagram_caption=short,
+                        hashtags=["เกม", "เกมตลก", "shorts"], emphasis=top, emoji={}, punchline_line=strongest)
     hooks = [Hook(text=short, style="bold_claim"), Hook(text="Nobody talks about this…", style="curiosity_gap"),
              Hook(text="Wait for the end 👀", style="curiosity_gap"), Hook(text=f"The truth about {top[0]}" if top else "Listen to this", style="controversy")]
-    strongest = max(range(w.s0, w.s1 + 1), key=lambda i: sents[i].get("peak", 0))
     return Creative(hooks=hooks, title=short, youtube_title=short[:80], youtube_description=first[:200], tags=top,
                     instagram_caption=f"{short}\n\nWhat do you think? 👇", hashtags=[t.replace(" ", "") for t in top] + ["shorts", "podcast"],
                     emphasis=top, emoji={}, punchline_line=strongest)
@@ -168,13 +173,13 @@ def snap_to_sentences(sents: list[dict], lo: int, hi: int) -> tuple[int, int]:
         # Lowercase start (Latin), a Hindi postposition/conjunction start, or any non-Latin line after a fragment.
         return first.islower() or word in HINDI_CONTINUATION
 
-    while lo > 0 and not sents[lo - 1]["text"].rstrip().endswith(TERMINAL) and continues(sents[lo]["text"]) \
+    while lo > 0 and not sents[lo - 1].get("spoken_end") and not sents[lo - 1]["text"].rstrip().endswith(TERMINAL) and continues(sents[lo]["text"]) \
             and sents[hi]["e"] - sents[lo - 1]["s"] < 95:
         lo -= 1
     while lo > 0 and sents[lo]["text"].strip().split(" ")[0].strip(",") in HINDI_CONTINUATION \
             and sents[hi]["e"] - sents[lo - 1]["s"] < 95:
         lo -= 1
-    while hi + 1 < len(sents) and not sents[hi]["text"].rstrip().endswith(TERMINAL) \
+    while hi + 1 < len(sents) and not sents[hi].get("spoken_end") and not sents[hi]["text"].rstrip().endswith(TERMINAL) \
             and sents[hi + 1]["e"] - sents[lo]["s"] < 95:
         hi += 1
     return lo, hi
@@ -204,7 +209,7 @@ def _refine(sents: list[dict], lo: int, hi: int, title: str, min_s: float, max_s
 
 
 def _refine_result(r, sents, lo: int, hi: int, a: int, b: int, min_s: float, max_s: float) -> dict:
-    if r is None:
+    if r is None or min(r.start_line, r.end_line) > b or max(r.start_line, r.end_line) < a:
         return {"lo": lo, "hi": hi, "drop": [], "structure": "other", "note": "", "ok": True, "sense": True}
     nlo, nhi = sorted((r.start_line, r.end_line))
     nlo, nhi = max(a, nlo), min(b, nhi)
@@ -223,17 +228,31 @@ def weighted(scores: MomentScore, weights: dict[str, float]) -> float:
     return round(sum(getattr(scores, k) * v for k, v in weights.items()), 3)
 
 
-def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> list[Moment]:
-    timeline = json.loads(Path(video.timeline_path).read_text())
-    transcript = json.loads(Path(video.transcript_path).read_text())
+def mine(video: Video, src: Source, progress: Callable[[float, str], None], *, persist: bool = True) -> list[Moment]:
+    timeline = json.loads(Path(video.timeline_path).read_text(encoding="utf-8"))
+    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
+    from ..gaming import is_gaming
+
+    gaming = is_gaming(src)
     sents = timeline["sentences"]
     if len(sents) < 3:
         return []
     min_s, max_s = float(settings.get("min_moment_s")), float(settings.get("max_moment_s"))
+    thai_gaming = gaming and (timeline.get("language") or video.language) == "th"
+    if thai_gaming:
+        # Thai speech often has no visible final punctuation. Exclude arbitrary max-word splits.
+        words = transcript["words"]
+        for i, sent in enumerate(sents):
+            sent["spoken_end"] = bool(words[sent["w1"] - 1].get("eos") or
+                                      sent.get("gap_after", 0) > 0.9 or i == len(sents) - 1)
     windows = cand.generate(timeline, min_s, max_s)
     if not windows:
         return []
     k = int(settings.get("llm_candidates_per_video"))
+    if gaming:
+        from ..performance import profile
+
+        k = max(2, min(k, profile(settings.get("performance_mode")).candidates))
     use_llm = llm.available()
     scouted = _llm_scout(sents, video.title, src.niche, min_s, max_s, progress) if use_llm else []
     # LLM-scouted arcs first (they read like an editor's picks), then the best heuristic windows.
@@ -279,7 +298,7 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
     for i, (w, res, final) in enumerate(scored):
         if len(chosen) >= keep_n:
             break
-        if final < min_final and len(chosen) >= 2:
+        if final < min_final and (gaming or len(chosen) >= 2):
             continue
         if res.hook < 4 and len(near_miss) >= 4:
             continue
@@ -304,7 +323,7 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
 
     # Never leave a video empty: if the strict pass found fewer than two clips, use the best near-misses
     # (clips the editor said make sense, but that were a little long, loose or slow to hook).
-    if len(chosen) < 2 and near_miss:
+    if not gaming and len(chosen) < 2 and near_miss:
         for _, w, res, final, edit_ in sorted(near_miss, key=lambda x: -x[0]):
             if len(chosen) >= max(2, min(keep_n, 3)):
                 break
@@ -347,7 +366,8 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
         keep_lines = [i for i in range(lo, hi + 1) if i not in set(edit_["drop"])]
         creative = packs[idx]
         if creative is None:
-            creative = _template_creative(sents, cand.Window(lo, hi, sents[lo]["s"], sents[hi]["e"]), keywords)
+            creative = _template_creative(sents, cand.Window(lo, hi, sents[lo]["s"], sents[hi]["e"]), keywords,
+                                          thai_gaming=thai_gaming)
         creative = _clean_creative(creative, transcript["words"], sents, lo, hi)
 
         punch = creative.punchline_line if lo <= creative.punchline_line <= hi else None
@@ -371,10 +391,11 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
             features=features, status="selected",
         )
         m.predicted_score = predict_moment(m)
-        with session() as s:
-            s.add(m)
-            s.commit()
-            s.refresh(m)
+        if persist:
+            with session() as s:
+                s.add(m)
+                s.commit()
+                s.refresh(m)
         moments.append(m)
     llm.unload()
     return moments
@@ -383,6 +404,8 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
 def _creative_language(video: Video, src: Source) -> str:
     from ..understand.transcribe import allowed_language
 
+    if (video.language or "").lower() == "th":
+        return "th"
     lang = allowed_language((video.language or "en").lower())
     if lang == "hi":
         return "hinglish" if src.caption_script == "latin" else "hindi_devanagari"
@@ -402,7 +425,8 @@ def _clean_creative(c: Creative, words: list[dict], sents: list[dict], lo: int, 
     if not hooks:
         hooks = [Hook(text=sents[lo]["text"][:60], style="bold_claim")]
     c.hooks = hooks[:5]
-    c.hashtags = [re.sub(r"[^\w]", "", h.lstrip("#")) for h in c.hashtags if h.strip("# ")][:15]
+    tags = ("".join(ch for ch in h if ch.isalnum() or ch == "_" or category(ch).startswith("M")) for h in c.hashtags)
+    c.hashtags = [tag for tag in tags if tag][:15]
     c.tags = [t.strip() for t in c.tags if t.strip()][:12]
     c.youtube_title = c.youtube_title.strip()[:95]
     return c

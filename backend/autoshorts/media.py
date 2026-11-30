@@ -8,6 +8,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import wave
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -37,7 +40,7 @@ def ffprobe_bin() -> str:
 
 
 def run(args: list[str], check: bool = True, capture: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
-    proc = subprocess.run(args, capture_output=capture, text=True, timeout=timeout)
+    proc = subprocess.run(args, capture_output=capture, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if check and proc.returncode != 0:
         tail = (proc.stderr or "")[-2000:]
         raise RuntimeError(f"{Path(args[0]).name} failed ({proc.returncode}): {tail}")
@@ -91,26 +94,66 @@ def probe(path: str | Path) -> Probe:
                  vcodec=(v or {}).get("codec_name", ""), acodec=(a or {}).get("codec_name", ""), rotation=rotation)
 
 
+@contextmanager
+def atomic_output(dst: str | Path):
+    """Publish a complete file on success. Keep the suffix for FFmpeg format detection."""
+    dst = Path(dst)
+    with tempfile.NamedTemporaryFile(dir=dst.parent, suffix=dst.suffix, delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        yield tmp
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def extract_audio(src: str | Path, dst: str | Path, sr: int = 16000) -> Path:
     """Mono 16 kHz WAV for transcription and audio analysis."""
-    ffmpeg("-i", str(src), "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", str(dst))
+    with atomic_output(dst) as tmp:
+        ffmpeg("-i", str(src), "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", str(tmp))
     return Path(dst)
 
 
-def load_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
-    import wave
+def valid_cached_audio(path: Path) -> bool:
+    """A legacy interrupted extraction may have a header but no final PCM frame."""
+    try:
+        with wave.open(str(path), "rb") as w:
+            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, 16000) or not w.getnframes():
+                return False
+            w.setpos(w.getnframes() - 1)
+            return len(w.readframes(1)) == 2
+    except (OSError, EOFError, wave.Error, RuntimeError):
+        return False
 
+
+def silent_pcm(path: Path) -> bool:
+    """Check the 16-bit ASR proxy for digital silence with bounded memory."""
+    with wave.open(str(path), "rb") as wav:
+        while block := wav.readframes(65536):
+            if block.count(0) != len(block):
+                return False
+    return True
+
+
+def load_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
     with wave.open(str(path), "rb") as w:
-        sr = w.getframerate()
-        n = w.getnframes()
-        raw = w.readframes(n)
-        width = w.getsampwidth()
-        channels = w.getnchannels()
-    if width != 2:
-        raise ValueError("expected 16-bit PCM")
-    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+        sr, n, channels = w.getframerate(), w.getnframes(), w.getnchannels()
+        if w.getsampwidth() != 2:
+            raise ValueError("expected 16-bit PCM")
+        if n * channels * 2 > Path(path).stat().st_size:
+            raise ValueError("truncated PCM audio")
+        audio = np.empty(n, dtype=np.float32)
+        block = max(1, (1 << 19) // channels)
+        for i in range(0, n, block):
+            dest = audio[i:i + block]
+            pcm = np.frombuffer(w.readframes(len(dest)), dtype="<i2").reshape(-1, channels)
+            if len(pcm) != len(dest):
+                raise ValueError("truncated PCM audio")
+            if channels == 1:
+                dest[:] = pcm[:, 0]
+            else:
+                pcm.mean(axis=1, dtype=np.float32, out=dest)
+            dest *= 1 / 32768
     return audio, sr
 
 
@@ -171,9 +214,10 @@ def video_encoder_args(preference: str = "auto", bitrate: str = "10M") -> list[s
     return ["-c:v", "h264"]
 
 
-def loudness(path: str | Path) -> dict:
+def loudness(path: str | Path, *, start: float = 0, seconds: float | None = None) -> dict:
     """Integrated loudness (LUFS) and true peak (dBTP) via ebur128."""
-    proc = ffmpeg("-i", str(path), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-", check=False)
+    region = ["-ss", str(start), "-t", str(seconds)] if seconds is not None else []
+    proc = ffmpeg(*region, "-i", str(path), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-", check=False)
     err = proc.stderr or ""
     summary = err[err.rfind("Summary:"):] if "Summary:" in err else err
     i = re.search(r"I:\s+(-?[\d.]+|-inf)\s+LUFS", summary)

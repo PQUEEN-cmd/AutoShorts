@@ -9,6 +9,7 @@ import time
 from .. import logs, settings
 from ..db import init_db
 from ..models import utcnow
+from ..performance import gpu_stats, profile
 from . import queue
 from .scheduler import Scheduler
 
@@ -29,12 +30,15 @@ class Worker:
 
     def _loop(self, lane: str, n: int) -> None:
         while not self.stop.is_set():
-            job = queue.claim(lane)
+            with self._count_lock:
+                paused = lane == "heavy" and settings.get("pause_heavy_jobs")
+                exclusive = profile(settings.get("performance_mode")).exclusive
+                job = None if paused or (exclusive and self.active) else queue.claim(lane)
+                if job is not None:
+                    self.active += 1
             if job is None:
                 self.stop.wait(1.0)
                 continue
-            with self._count_lock:
-                self.active += 1
             try:
                 queue.run_one(job)
             finally:
@@ -52,19 +56,20 @@ class Worker:
                 req = settings.get("free_memory_request") or ""
                 idle_s = time.time() - self.last_active
                 limit = float(settings.get("unload_idle_minutes") or 0) * 60
-                if self.active == 0:
-                    if req:
-                        settings.set("free_memory_request", "")
-                        settings.set("last_free_memory", {**memory.free_all(), "at": utcnow().isoformat(), "why": "manual"})
-                        freed_since_idle = True
-                    elif limit and idle_s > limit and not freed_since_idle and memory.loaded():
-                        settings.set("last_free_memory", {**memory.free_all(), "at": utcnow().isoformat(), "why": "idle"})
-                        freed_since_idle = True
-                else:
-                    freed_since_idle = False
+                with self._count_lock:
+                    if self.active == 0:
+                        if req:
+                            settings.set("free_memory_request", "")
+                            settings.set("last_free_memory", {**memory.free_all(), "at": utcnow().isoformat(), "why": "manual"})
+                            freed_since_idle = True
+                        elif limit and idle_s > limit and not freed_since_idle:
+                            settings.set("last_free_memory", {**memory.free_all(), "at": utcnow().isoformat(), "why": "idle"})
+                            freed_since_idle = True
+                    else:
+                        freed_since_idle = False
                 settings.set("worker_memory", {"rss_mb": round(memory.rss_mb()), "models": memory.loaded(),
                                                "busy": self.active > 0, "pending_free": bool(req) and self.active > 0,
-                                               "at": utcnow().isoformat()})
+                                               "gpus": gpu_stats(), "at": utcnow().isoformat()})
             except Exception as exc:
                 log.warning("memory monitor: %s", exc)
             self.stop.wait(3)

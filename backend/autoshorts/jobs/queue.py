@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import text
-from sqlmodel import select
+from sqlmodel import Session, select
 
 from .. import logs
 from ..db import engine, session
@@ -52,14 +53,14 @@ def task(kind: str, lane: str = "light", max_attempts: int = 3):
 
 
 def enqueue(kind: str, payload: dict | None = None, *, priority: int = 0, delay_s: float = 0,
-            dedupe_key: str = "", lane: str | None = None) -> Job | None:
+            dedupe_key: str = "", lane: str | None = None, db: Session | None = None) -> Job | None:
     """Queue a job. With `dedupe_key`, skips if an identical job is already waiting or running."""
     spec = REGISTRY.get(kind)
     if spec is None:
         from . import tasks  # noqa: F401 - the API process registers tasks lazily
 
         spec = REGISTRY.get(kind)
-    with session() as s:
+    with (nullcontext(db) if db is not None else session()) as s:
         if dedupe_key:
             existing = s.exec(select(Job).where(Job.dedupe_key == dedupe_key,
                                                 Job.status.in_(("queued", "running")))).first()
@@ -70,8 +71,11 @@ def enqueue(kind: str, payload: dict | None = None, *, priority: int = 0, delay_
                   max_attempts=spec.max_attempts if spec else 3,
                   run_after=utcnow() + timedelta(seconds=delay_s))
         s.add(job)
-        s.commit()
-        s.refresh(job)
+        if db is None:
+            s.commit()
+            s.refresh(job)
+        else:
+            s.flush()  # caller commits the selection and the queued job together
         return job
 
 

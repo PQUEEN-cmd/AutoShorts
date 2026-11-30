@@ -36,6 +36,13 @@ def init_db() -> None:
     from . import models  # noqa: F401 - registers tables
 
     SQLModel.metadata.create_all(engine())
+    # create_all does not add columns to existing installs. Serialize the check and
+    # ALTER because the API and worker may start against the same SQLite file.
+    with engine().begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(video)")}
+        if "render_mode" not in columns:
+            conn.exec_driver_sql("ALTER TABLE video ADD COLUMN render_mode TEXT NOT NULL DEFAULT 'batch'")
     try:
         os.chmod(paths().db, 0o600)
     except OSError:

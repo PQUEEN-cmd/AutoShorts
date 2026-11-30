@@ -52,7 +52,7 @@ def score_window(sents: list[dict], s0: int, s1: int) -> tuple[float, dict]:
     laughs = sum(s.get("laughs", 0) for s in chunk)
     speakers = {s.get("speaker") for s in chunk if s.get("speaker")}
     rate = sum(s.get("rate", 0) for s in chunk) / len(chunk)
-    ends_clean = chunk[-1]["text"].rstrip().endswith((".", "!", "?", "।"))
+    ends_clean = chunk[-1].get("spoken_end", False) or chunk[-1]["text"].rstrip().endswith((".", "!", "?", "।"))
     dead_air = sum(min(2.0, s.get("gap_after", 0)) for s in chunk[:-1])
     hook = hook_signal(first)
     payoff = sentence_intensity(chunk[-1]) + 0.3 * chunk[-1].get("exclaim", False) + 0.4 * (laughs > 0)
@@ -84,7 +84,7 @@ def generate(timeline: dict, min_s: float = 20, max_s: float = 90) -> list[Windo
                 break
             if dur < min_s:
                 continue
-            if not sents[j]["text"].rstrip().endswith((".", "!", "?", "।", "…")):
+            if not sents[j].get("spoken_end") and not sents[j]["text"].rstrip().endswith((".", "!", "?", "।", "…")):
                 continue
             score, feats = score_window(sents, i, j)
             out.append(Window(i, j, start, sents[j]["e"], score, feats))

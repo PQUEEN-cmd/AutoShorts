@@ -13,7 +13,10 @@ def _check(name: str, passed: bool, detail: str, blocking: bool = True) -> dict:
     return {"name": name, "passed": bool(passed), "detail": detail, "blocking": blocking}
 
 
-def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[dict]) -> tuple[bool, list[dict], dict]:
+def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[dict], *, source_path=None) -> tuple[bool, list[dict], dict]:
+    from .gaming import is_gaming
+
+    gaming = is_gaming(src)
     results: list[dict] = []
     try:
         pr = probe(path)
@@ -26,6 +29,9 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     yt_max = float(settings.get("max_duration_youtube"))
     ig_max = float(settings.get("max_duration_instagram"))
     min_d = float(settings.get("min_duration"))
+    original_mix = gaming and stats.get("source_game_audio", False)
+    if original_mix:
+        min_d = min(5, min_d)
     fits = {"youtube": min_d <= d <= yt_max, "instagram": min_d <= d <= ig_max}
     allowed = [p for p in (src.allowed_platforms or []) if p in fits]
     ok_any = any(fits[p] for p in allowed) if allowed else False
@@ -39,6 +45,17 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     ln = loudness(path)
     lufs, tp = ln.get("lufs"), ln.get("true_peak")
     loud_ok = lufs is not None and abs(lufs - target) <= 1.5 and (tp is None or tp <= -0.5)
+    if original_mix:
+        # Compare the encoded output with the actual selected source span. A missing
+        # output track still fails format QC even when the source was silent.
+        if source_path is None:
+            expected = None
+        elif probe(source_path).has_audio:
+            expected = loudness(source_path, start=moment.start_s, seconds=moment.end_s - moment.start_s)["true_peak"]
+        else:
+            expected = float("-inf")
+        loud_ok = tp is not None and expected is not None and (
+            expected == tp == float("-inf") or abs(tp - expected) <= 4)
     results.append(_check("loudness", loud_ok, f"{lufs if lufs is not None else '?'} LUFS, peak {tp if tp is not None else '?'} dBFS"))
 
     fif = stats.get("face_in_frame")
@@ -59,7 +76,9 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     monotonic = all(b[2] >= a[2] for a, b in zip(ow, ow[1:]))
     in_range = all(0 <= w[2] <= d + 0.1 for w in ow)
     conf = sum(w[4] for w in ow) / len(ow) if ow else 0
-    results.append(_check("captions_in_sync", bool(ow) and monotonic and in_range and conf >= 0.5,
+    visual_no_speech = gaming and (original_mix or bool((moment.meta or {}).get("visual_candidate"))) and not ow and not any(
+        w["s"] < moment.end_s and w["e"] > moment.start_s for w in words)
+    results.append(_check("captions_in_sync", visual_no_speech or (bool(ow) and monotonic and in_range and conf >= 0.5),
                           f"{len(ow)} words, avg confidence {conf:.2f}"))
 
     first = stats.get("first_word_at")
@@ -72,12 +91,12 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     hook_ok = first is not None and first <= 1.2 and (hook_score >= 5 or strong_open or not moment.scores)
     results.append(_check("hook_in_first_3s", hook_ok,
                           f"speech at {first if first is None else round(first, 2)}s, hook overlay "
-                          f"{'on' if stats.get('hook_until') else 'off'}, hook score {hook_score:.0f}/10"))
+                          f"{'on' if stats.get('hook_until') else 'off'}, hook score {hook_score:.0f}/10", blocking=not gaming))
 
     gaps = [b[2] - a[3] for a, b in zip(ow, ow[1:])]
     max_gap = max(gaps) if gaps else 0
     results.append(_check("no_dead_air", max_gap <= 1.5, f"longest silence {max_gap:.2f}s",
-                          blocking=bool(settings.get("jump_cuts"))))
+                          blocking=not gaming and bool(settings.get("jump_cuts"))))
 
     passed = all(r["passed"] for r in results if r["blocking"])
     return passed, results, fits

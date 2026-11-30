@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import time
 from collections.abc import Callable
@@ -63,6 +64,8 @@ class FrameReader:
         size = self.w * self.h * 3
         buf = self.proc.stdout.read(size)
         if len(buf) < size:
+            if self.proc.wait() != 0 or buf:
+                raise RuntimeError(f"decoder produced no complete frame at {self.start + self.n / self.fps:.3f}s")
             self.eof = True
             return False
         self.cur = np.frombuffer(buf, np.uint8).reshape(self.h, self.w, 3)
@@ -75,7 +78,7 @@ class FrameReader:
             if not self._read():
                 break
         if self.cur is None:
-            return np.zeros((self.h, self.w, 3), np.uint8)
+            raise RuntimeError(f"decoder produced no frames at {self.start:.3f}s")
         return self.cur
 
     def close(self) -> None:
@@ -198,29 +201,28 @@ class Master:
         return tr[lo]
 
 
-def _master_key(moment: Moment, layout: str, a: float, b: float) -> str:
-    return f"{layout}:{round(a, 1)}:{round(b, 1)}:v2"
-
-
 def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, float],
-                  progress: Callable[[float, str], None]) -> Master:
+                  progress: Callable[[float, str], None], timing: dict | None = None, *, game_audio: bool = False) -> Master:
     """Reuse a cached master covering `need` (source seconds) or build one."""
     from ..db import session
 
+    version = "game-audio-v1" if game_audio else "v2"
     for key, m in ((moment.meta or {}).get("masters") or {}).items():
         # (a few frames of tolerance: cut ranges round to the millisecond and can sit just outside)
-        if key.startswith(f"{layout}:") and key.endswith(":v2") and m["span0"] <= need[0] + 0.15 and m["span1"] >= need[1] - 0.15 \
+        if key.startswith(f"{layout}:") and key.endswith(f":{version}") and m["span0"] <= need[0] + 0.15 and m["span1"] >= need[1] - 0.15 \
                 and Path(m["path"]).exists() and Path(m["audio"]).exists():
+            if timing is not None:
+                timing["master_cached"] = True
             return Master(**m)
     dur = probe(video.file_path).duration or (need[1] + MARGIN)
     a, b = max(0.0, need[0] - MARGIN), min(dur, need[1] + MARGIN)
-    master = build_master(video, moment, layout, a, b, progress)
+    master = build_master(video, moment, layout, a, b, progress, game_audio=game_audio)
     with session() as s:
         mm = s.get(Moment, moment.id)
         if mm is not None:
             meta = dict(mm.meta or {})
             masters = dict(meta.get("masters") or {})
-            masters[_master_key(moment, layout, a, b)] = asdict(master)
+            masters[f"{layout}:{round(a, 1)}:{round(b, 1)}:{version}"] = asdict(master)
             meta["masters"] = masters
             mm.meta = meta
             s.add(mm)
@@ -230,10 +232,8 @@ def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, 
 
 
 def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: float,
-                 progress: Callable[[float, str], None]) -> Master:
+                 progress: Callable[[float, str], None], *, game_audio: bool = False) -> Master:
     t0 = time.time()
-    transcript = json.loads(Path(video.transcript_path).read_text())
-    words = transcript["words"]
     fps = float(settings.get("fps") or 30)
     pr = probe(video.file_path)
     audio_only = pr.width == 0 or pr.vcodec in ("mjpeg", "png", "")
@@ -244,7 +244,11 @@ def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: fl
     vpath, apath = out_dir / f"{stem}.mp4", out_dir / f"{stem}.wav"
 
     # Voice: cleaned once here; the assembly only cuts and mixes it.
-    A.master_voice(video.file_path, a, b, apath, has_audio=pr.has_audio)
+    if game_audio:
+        # Mix the selected intervals directly from the original game track.
+        apath = Path(video.file_path)
+    else:
+        A.master_voice(video.file_path, a, b, apath, has_audio=pr.has_audio)
     if faceless:
         # Faceless videos are already 9:16, drawn and graded: no tracking or reframing to do, so the
         # assembly reads the faceless video itself (offset by span0) instead of a re-encoded copy.
@@ -254,7 +258,11 @@ def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: fl
 
     dw, dh = (1080, 1080) if audio_only else _decode_size(pr.width, pr.height)
     camera = None
-    if not audio_only and not faceless:
+    if not audio_only and layout_pref == "fit":
+        # The camera already selects full for portrait and fit for landscape without tracks.
+        camera = Camera(dw, dh, [], [], [], (a, b), prefer="fit")
+    elif not audio_only:
+        words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
         progress(0.05, "tracking faces")
         cuts_rel = scene_cuts(video.file_path, a, b - a)
         analysis = F.analyze(video.file_path, a, b - a, cuts_rel)
@@ -314,7 +322,7 @@ def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: fl
             if i % 3 == 0:
                 track.append([round(t_src, 3), layout, round(float(focus[0]), 3), round(float(focus[1]), 3),
                               None if face_bottom is None else round(float(face_bottom), 3)])
-            enc.stdin.write(frame.tobytes())
+            enc.stdin.write(memoryview(frame).cast("B"))
             if i % 20 == 0:
                 progress(0.08 + 0.32 * i / max(1, n), f"framing the speaker {i}/{n}")
     finally:
@@ -344,20 +352,16 @@ def _zoom_crop(frame: np.ndarray, z: float, fx: float, fy: float, out_w: int, ou
     return _warp(frame, r, out_w, out_h)
 
 
-def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path: Path,
-           caption_edits: dict | None = None, progress: Callable[[float, str], None] | None = None,
-           burn: bool = True, overrides: dict | None = None, quality: str | None = None,
-           ranges: list[tuple[float, float, float]] | None = None) -> dict:
-    """Build (or reuse) the moment's master, then assemble this variant from it.
+def edit_decisions(transcript: dict, moment: Moment, spec: RenderSpec, gaming: bool,
+                   ranges: list[tuple[float, float, float]] | None = None) -> E.EDL:
+    """Source-time cuts used by both the virtual preview and the final compositor."""
+    from ..gaming import build_gaming_edl
 
-    burn=False: a clean draft for review (text is drawn live by the dashboard).
-    burn=True: the final file with text baked in (used on approval)."""
-    t_start = time.time()
-    progress = progress or (lambda f, m="": None)
-    quality = quality or ("final" if burn else "draft")
-    transcript = json.loads(Path(video.transcript_path).read_text())
     words = transcript["words"]
-
+    if gaming:
+        spec.layout = "fit"
+        spec.opening = "straight"
+        spec.length = "full"
     start, end = moment.start_s, moment.end_s
     if spec.length == "tight" and moment.tight_start_s is not None:
         start, end = moment.tight_start_s, moment.tight_end_s or end
@@ -366,10 +370,36 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
         # The editor's virtual cut (reordered / trimmed / cut sections), already jump-cut.
         edl = E.from_ranges(words, ranges)
         spec.opening = "straight"
+    elif gaming:
+        duration = float(transcript["duration"])
+        edl = build_gaming_edl(words, max(0.0, start), min(end, duration), duration)
     else:
-        edl = E.build(words, start, end, jump_cuts=bool(settings.get("jump_cuts")),
-                      max_pause=float(settings.get("max_pause_s")), cold_open=cold, alt_zoom=1.0,
+        cut_settings = (moment.meta or {}).get("preview_cut_settings")
+        get_cut = cut_settings.get if cut_settings else settings.get
+        edl = E.build(words, start, end, jump_cuts=bool(get_cut("jump_cuts")),
+                      max_pause=float(get_cut("max_pause_s")), cold_open=cold, alt_zoom=1.0,
                       exclude=(moment.meta or {}).get("drop") or None)
+    return edl
+
+
+def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path: Path,
+           caption_edits: dict | None = None, progress: Callable[[float, str], None] | None = None,
+           burn: bool = True, overrides: dict | None = None, quality: str | None = None,
+           ranges: list[tuple[float, float, float]] | None = None) -> dict:
+    """Build (or reuse) the moment's master, then assemble this variant from it.
+
+    burn=False: a clean draft for review (text is drawn live by the dashboard).
+    burn=True: the final file with text baked in (used on approval)."""
+    t_start = time.perf_counter()
+    progress = progress or (lambda f, m="": None)
+    quality = quality or ("final" if burn else "draft")
+    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
+    words = transcript["words"]
+
+    from ..gaming import is_gaming
+
+    gaming = is_gaming(src)
+    edl = edit_decisions(transcript, moment, spec, gaming, ranges)
     tmp = paths().tmp / f"render_{out_path.stem}_{quality}"
     tmp.mkdir(parents=True, exist_ok=True)
     narration = None
@@ -384,13 +414,20 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     duration = edl.duration
     timed = [s for s in edl.segments if s.kind != "still"] or edl.segments
     need = (min(s.src_start for s in timed), max(s.src_end for s in timed))
-    master = ensure_master(video, moment, spec.layout or "auto", need, progress)
+    master_timing = {"master_cached": False}
+    master_start = time.perf_counter()
+    meta = moment.meta or {}
+    game_audio = gaming and (meta.get("source_game_audio") or meta.get("visual_candidate")
+                             or settings.get("visual_scan_enabled"))
+    master = ensure_master(video, moment, spec.layout or "auto", need, progress, timing=master_timing, game_audio=game_audio)
+    master_s = time.perf_counter() - master_start
 
+    plan_start = time.perf_counter()
     progress(0.42, "planning edit")
-    model = _cached_plan(moment, edl, spec, src, video.language or "en")
+    model = None if meta.get("visual_candidate") else _cached_plan(moment, edl, spec, src, video.language or "en")
     hook_s = float(settings.get("hook_seconds"))
     try:
-        stress_list = json.loads(Path(video.timeline_path).read_text()).get("stress") or []
+        stress_list = json.loads(Path(video.timeline_path).read_text(encoding="utf-8")).get("stress") or []
     except (OSError, ValueError):
         stress_list = []
     tl = P.schedule(edl, model, emphasis_words=moment.emphasis or [], emoji_map=moment.emoji or {},
@@ -409,6 +446,7 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
         tl.broll = tl.broll[: int(settings.get("ai_broll"))]
         broll_frames = _broll_images(video, moment, tl.broll, progress)
 
+    audio_start = time.perf_counter()
     progress(0.48, "mixing audio")
     mood = spec.music_mood if spec.music_mood is not None else tl.music_mood
     if faceless and (not mood or mood == "none"):
@@ -416,11 +454,16 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     music_on = settings.get("music_enabled") or (faceless and settings.get("faceless_music"))
     music = A.pick_music(mood, moment.id or 0) if music_on and mood != "none" else None
     audio_path = tmp / "audio.m4a"
+    if game_audio:
+        tl.sfx = []
+        music = None
     A.build(master.audio, edl, audio_path, sfx_events=tl.sfx, music=music,
             music_db=float(settings.get("music_volume_db")), narration=narration,
-            target_lufs=float(settings.get("target_lufs")), has_audio=True, src_offset=master.span0,
+            target_lufs=float(settings.get("target_lufs")), has_audio=probe(video.file_path).has_audio if game_audio else True,
+            src_offset=0 if game_audio else master.span0, preserve_level=game_audio,
             voice_chain=False)
 
+    graphics_start = time.perf_counter()
     from .burn import merged
 
     text = merged({"caption_style": spec.caption_style, "brand": settings.get("brand_color")}, overrides)
@@ -444,15 +487,9 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     fps = master.fps
     # full master res so zooms stay sharp (faceless videos are already the output size)
     dec_size = (W, H) if master.frames_from_source else (MW, MH)
-    enc = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-                            "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-", "-i", str(audio_path), "-map", "0:v", "-map", "1:a",
-                            *video_encoder_args(settings.get("encoder") or "auto",
-                                                settings.get("video_bitrate") or "10M"),
-                            "-pix_fmt", "yuv420p", "-r", f"{fps}", "-g", f"{int(fps * 2)}", "-c:a", "copy",
-                            "-movflags", "+faststart", "-shortest", str(out_path)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    encoder = video_encoder_args(settings.get("encoder") or "auto", settings.get("video_bitrate") or "10M")
+    assembly_start = time.perf_counter()
     n_frames = int(round(duration * fps))
-    readers: dict[int, FrameReader] = {}
-    still_cache: dict[int, np.ndarray] = {}
     layouts: dict[str, int] = {}
     thumb_frame = None
     clean_thumb = None
@@ -460,95 +497,139 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     cap_y_smooth: float | None = None
     y_track: list = []
     last_caption_y = caps.y
-    try:
-        for i in range(n_frames):
-            t = i / fps
-            seg = edl.segment_at(t)
-            si = edl.segments.index(seg)
-            t_src = edl.to_source(t)
-            m_t = t_src if master.frames_from_source else t_src - master.span0
-            zoom = seg.zoom * tl.zoom_at(t)
-            if seg.kind == "still":
-                zoom *= 1.0 + 0.06 * (t - seg.out_start) / max(0.1, seg.duration)
-                if si not in still_cache:
-                    rd = FrameReader(master.path, m_t, fps, dec_size)
-                    still_cache[si] = rd.get(m_t).copy()
-                    rd.close()
-                mframe = still_cache[si]
-            else:
-                if si not in readers:
-                    prev = edl.segments[si - 1] if si > 0 else None
-                    if prev is not None and prev.kind == seg.kind == "main" and (si - 1) in readers \
-                            and seg.src_start >= prev.src_end - 0.01:
-                        readers[si] = readers.pop(si - 1)
-                    else:
-                        for k in list(readers):
-                            readers.pop(k).close()
-                        readers[si] = FrameReader(master.path, m_t, fps, dec_size)
-                mframe = readers[si].get(m_t)
-            _, layout, fx, fy, face_bottom = master.at(t_src)
-            panel = over.panel_at(t)
-            if panel is not None:
-                from .graphics import PANEL_H, draw_panel
+    fit_graph = (bool(settings.get("ffmpeg_fit_draft")) and not burn and n_frames > 0
+                 and len(edl.segments) == 1 and edl.segments[0].kind == "main"
+                 and not (tl.cards or tl.flashes or broll_frames or master.frames_from_source)
+                 and bool(master.track) and all(row[1] == "fit" for row in master.track))
+    graph_warning = ""
+    if fit_graph:
+        from .fit_draft import try_render_fit
 
-                fh, fw = mframe.shape[:2]
-                bh = H - PANEL_H
-                sub_w = fw
-                sub_h = sub_w * bh / W
-                cy = fh * max(0.0, min(1.0, fy + 0.05))
-                sub = Rect(0, min(max(0.0, cy - sub_h / 2), fh - sub_h), sub_w, sub_h)
-                frame = np.empty((H, W, 3), np.uint8)
-                frame[PANEL_H:] = _warp(mframe, sub, W, bh)
-                draw_panel(frame, panel, t)
-                layout = "explainer"
-            else:
-                frame = _zoom_crop(mframe, min(zoom, 1.6), fx, fy, W, H) if layout in ("follow", "full", "group") \
-                    else _zoom_crop(mframe, 1.0, 0.5, 0.5, W, H)
-            layouts[layout] = layouts.get(layout, 0) + 1
-            for ev, img in broll_frames:
-                if ev.start <= t <= ev.end:
-                    f = (t - ev.start) / max(0.1, ev.end - ev.start)
-                    a_ = min(1.0, (t - ev.start) / 0.12, (ev.end - t) / 0.12)
-                    cv2.addWeighted(_broll_frame(img, f), a_, frame, 1 - a_, 0, dst=frame)
-                    layout = "broll"
-            over.draw_card_background(frame, t)
-            cap_y = (0.5 if layout == "split" else 0.71 if layout in ("fit", "audiogram")
-                     else 0.84 if layout in ("explainer", "screencast") else caps.y)
-            if layout == "follow" and face_bottom is not None and cap_y - 0.04 < face_bottom:
-                target = min(0.79, face_bottom + 0.06)
-                cap_y_smooth = target if cap_y_smooth is None else cap_y_smooth + (target - cap_y_smooth) * 0.15
-                cap_y = cap_y_smooth
-            if text.get("caption_y") is not None:
-                cap_y = float(text["caption_y"])
-            last_caption_y = cap_y
-            if i % 3 == 0:
-                y_track.append([round(t, 2), round(cap_y, 3), layout])
-            over.draw(frame, t, cap_y, layer="base")
-            if burn:
-                if not text.get("hide_captions"):
-                    caps.draw(frame, t, cap_y)
-                over.draw(frame, t, cap_y, layer="text")
-            if thumb_frame is None and t >= thumb_t:
-                thumb_frame = frame.copy()
-                if not burn:
-                    clean_thumb = frame.copy()      # poster for the live preview (text is drawn on top there)
-                    caps.draw(thumb_frame, t, cap_y)
-                    over.draw(thumb_frame, t, cap_y, layer="text")
-            enc.stdin.write(frame.tobytes())
-            if i % 15 == 0:
-                progress(0.5 + 0.49 * i / max(1, n_frames), f"assembling {i}/{n_frames} frames")
-    finally:
-        for rd in readers.values():
-            rd.close()
+        fit_graph, encoder, graph_warning = try_render_fit(master, edl.segments[0], audio_path, out_path,
+                                                           n_frames, encoder, settings.get("video_bitrate") or "10M", progress)
+        if not fit_graph:
+            log.warning("retrying with the reference compositor: %s", graph_warning)
+
+    if fit_graph:
+        layouts["fit"] = n_frames
+        last_caption_y = float(text["caption_y"]) if text.get("caption_y") is not None else 0.71
+        y_track = [[round(i / fps, 2), round(last_caption_y, 3), "fit"] for i in range(0, n_frames, 3)]
+        ti = min(n_frames - 1, math.ceil(thumb_t * fps))
+        rd = FrameReader(str(out_path), ti / fps, fps, (W, H))
         try:
-            enc.stdin.close()
-        except BrokenPipeError:
-            pass
-        err = enc.stderr.read().decode(errors="ignore") if enc.stderr else ""
-        rc = enc.wait()
-    if rc != 0:
-        raise RuntimeError(f"encoder failed: {err[-1500:]}")
+            clean_thumb = rd.get(ti / fps).copy()
+        finally:
+            rd.close()
+        thumb_frame = clean_thumb.copy()
+        caps.draw(thumb_frame, ti / fps, last_caption_y)
+        over.draw(thumb_frame, ti / fps, last_caption_y, layer="text")
+    else:
+        decode_s = compose_s = pipe_s = 0.0
+        readers: dict[int, FrameReader] = {}
+        still_cache: dict[int, np.ndarray] = {}
+        enc = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-", "-i", str(audio_path), "-map", "0:v", "-map", "1:a",
+                                *encoder,
+                                "-pix_fmt", "yuv420p", "-r", f"{fps}", "-g", f"{int(fps * 2)}", "-c:a", "copy",
+                                "-movflags", "+faststart", "-shortest", str(out_path)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            for i in range(n_frames):
+                frame_start = time.perf_counter()
+                t = i / fps
+                seg = edl.segment_at(t)
+                si = edl.segments.index(seg)
+                t_src = edl.to_source(t)
+                m_t = t_src if master.frames_from_source else t_src - master.span0
+                zoom = seg.zoom * tl.zoom_at(t)
+                if seg.kind == "still":
+                    zoom *= 1.0 + 0.06 * (t - seg.out_start) / max(0.1, seg.duration)
+                    if si not in still_cache:
+                        rd = FrameReader(master.path, m_t, fps, dec_size)
+                        try:
+                            still_cache[si] = rd.get(m_t).copy()
+                        finally:
+                            rd.close()
+                    mframe = still_cache[si]
+                else:
+                    if si not in readers:
+                        prev = edl.segments[si - 1] if si > 0 else None
+                        if prev is not None and prev.kind == seg.kind == "main" and (si - 1) in readers \
+                                and seg.src_start >= prev.src_end - 0.01:
+                            readers[si] = readers.pop(si - 1)
+                        else:
+                            for k in list(readers):
+                                readers.pop(k).close()
+                            readers[si] = FrameReader(master.path, m_t, fps, dec_size)
+                    mframe = readers[si].get(m_t)
+                decoded = time.perf_counter()
+                decode_s += decoded - frame_start
+                _, layout, fx, fy, face_bottom = master.at(t_src)
+                panel = over.panel_at(t)
+                if panel is not None:
+                    from .graphics import PANEL_H, draw_panel
 
+                    fh, fw = mframe.shape[:2]
+                    bh = H - PANEL_H
+                    sub_w = fw
+                    sub_h = sub_w * bh / W
+                    cy = fh * max(0.0, min(1.0, fy + 0.05))
+                    sub = Rect(0, min(max(0.0, cy - sub_h / 2), fh - sub_h), sub_w, sub_h)
+                    frame = np.empty((H, W, 3), np.uint8)
+                    frame[PANEL_H:] = _warp(mframe, sub, W, bh)
+                    draw_panel(frame, panel, t)
+                    layout = "explainer"
+                else:
+                    frame = _zoom_crop(mframe, min(zoom, 1.6), fx, fy, W, H) if layout in ("follow", "full", "group") \
+                        else _zoom_crop(mframe, 1.0, 0.5, 0.5, W, H)
+                layouts[layout] = layouts.get(layout, 0) + 1
+                for ev, img in broll_frames:
+                    if ev.start <= t <= ev.end:
+                        f = (t - ev.start) / max(0.1, ev.end - ev.start)
+                        a_ = min(1.0, (t - ev.start) / 0.12, (ev.end - t) / 0.12)
+                        cv2.addWeighted(_broll_frame(img, f), a_, frame, 1 - a_, 0, dst=frame)
+                        layout = "broll"
+                over.draw_card_background(frame, t)
+                cap_y = (0.5 if layout == "split" else 0.71 if layout in ("fit", "audiogram")
+                         else 0.84 if layout in ("explainer", "screencast") else caps.y)
+                if layout == "follow" and face_bottom is not None and cap_y - 0.04 < face_bottom:
+                    target = min(0.79, face_bottom + 0.06)
+                    cap_y_smooth = target if cap_y_smooth is None else cap_y_smooth + (target - cap_y_smooth) * 0.15
+                    cap_y = cap_y_smooth
+                if text.get("caption_y") is not None:
+                    cap_y = float(text["caption_y"])
+                last_caption_y = cap_y
+                if i % 3 == 0:
+                    y_track.append([round(t, 2), round(cap_y, 3), layout])
+                over.draw(frame, t, cap_y, layer="base")
+                if burn:
+                    if not text.get("hide_captions"):
+                        caps.draw(frame, t, cap_y)
+                    over.draw(frame, t, cap_y, layer="text")
+                if thumb_frame is None and t >= thumb_t:
+                    thumb_frame = frame.copy()
+                    if not burn:
+                        clean_thumb = frame.copy()      # poster for the live preview (text is drawn on top there)
+                        caps.draw(thumb_frame, t, cap_y)
+                        over.draw(thumb_frame, t, cap_y, layer="text")
+                composed = time.perf_counter()
+                compose_s += composed - decoded
+                enc.stdin.write(memoryview(frame).cast("B"))
+                pipe_s += time.perf_counter() - composed
+                if i % 15 == 0:
+                    progress(0.5 + 0.49 * i / max(1, n_frames), f"assembling {i}/{n_frames} frames")
+        finally:
+            for rd in readers.values():
+                rd.close()
+            try:
+                enc.stdin.close()
+            except BrokenPipeError:
+                pass
+            err = enc.stderr.read().decode(errors="ignore") if enc.stderr else ""
+            rc = enc.wait()
+        if rc != 0:
+            raise RuntimeError(f"encoder failed: {err[-1500:]}")
+
+    thumb_start = time.perf_counter()
     thumb_path = out_path.with_suffix(".jpg")
     if thumb_frame is not None:
         cv2.imwrite(str(thumb_path), cv2.resize(thumb_frame, (540, 960), interpolation=cv2.INTER_AREA),
@@ -560,9 +641,18 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     for p in tmp.iterdir():
         p.unlink(missing_ok=True)
     tmp.rmdir()
-    elapsed = time.time() - t_start
+    ended = time.perf_counter()
+    stage_seconds = {"edl": master_start - t_start, "master": master_s, "planning": audio_start - plan_start,
+                     "audio": graphics_start - audio_start, "graphics_setup": assembly_start - graphics_start,
+                     "assembly": thumb_start - assembly_start, "finish": ended - thumb_start}
+    if not fit_graph:
+        stage_seconds.update(decode_wait=decode_s, compose=compose_s, encoder_write=pipe_s)
+    elapsed = ended - t_start
     log.info("assembled %s (%s, %.1fs) in %.1fs", out_path.name, quality, duration, elapsed)
     return {
+        **master_timing, "source_game_audio": bool(game_audio), "master_s": round(master_s, 4), "encoder": encoder[1],
+        "assembly_path": "ffmpeg_fit" if fit_graph else "reference", "assembly_warning": graph_warning,
+        "stage_seconds": {k: round(v, 4) for k, v in stage_seconds.items()},
         "duration": duration, "frames": n_frames, "edl": edl.to_json(), "layouts": layouts,
         "face_in_frame": master.face_ok,
         "words": [[w.index, w.text, round(w.start, 3), round(w.end, 3), w.prob] for w in edl.words],
@@ -571,6 +661,7 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
         "zooms": len(tl.punches), "framings": len(tl.framings), "preset": tl.preset, "broll": len(broll_frames),
         "emphasis_words": [edl.words[i].text for i in sorted(tl.emphasis)],
         "cards": [asdict(c) for c in tl.cards], "emoji": len(tl.emoji), "sfx": len(tl.sfx),
+        "sfx_events": [asdict(event) for event in tl.sfx],
         "headline": tl.headline, "cta": tl.cta, "music": music.name if music else "", "loop": tl.loop,
         "thumb": str(thumb_path) if thumb_frame is not None else "",
         "thumb_clean": str(clean_path) if clean_thumb is not None else "", "render_seconds": round(elapsed, 1),
@@ -674,7 +765,7 @@ def _load_art(video: Video) -> np.ndarray | None:
 
 def _energy_lookup(video: Video):
     try:
-        tl = json.loads(Path(video.timeline_path).read_text())
+        tl = json.loads(Path(video.timeline_path).read_text(encoding="utf-8"))
         e = np.array(tl["energy"], dtype=np.float32)
         lo, hi = np.percentile(e, 20), np.percentile(e, 99)
         return (np.clip((e - lo) / max(1e-3, hi - lo), 0, 1), tl.get("hop", 0.1))

@@ -336,14 +336,18 @@ def test_audio_master_and_mix_end_to_end(tmp_path):
     assert abs(probe(out).duration - edl.duration) < 0.15
 
 
-def test_hook_lines_are_balanced():
+def test_hook_lines_are_balanced(monkeypatch):
     from autoshorts.render import text as T
+    from autoshorts.render import text_skia
     from autoshorts.render.overlays import balanced_lines
 
+    monkeypatch.setattr(text_skia, "ensure_fonts", lambda: [])
+    text_skia._collection.cache_clear()
     st = T.TextStyle(font=T.resolve_font("AvenirNext-Bold", "AvenirNext-Heavy"), size=72)
     lines = balanced_lines("These deep sea creatures look alien", st, 880, 3)
     assert len(lines) == 2 and all(len(l.split()) >= 2 for l in lines)      # no orphan word
     assert balanced_lines("Short hook", st, 880) == ["Short hook"]
+    text_skia._collection.cache_clear()
 
 
 

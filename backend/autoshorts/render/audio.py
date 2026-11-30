@@ -72,7 +72,7 @@ def master_voice(src: str, a: float, b: float, out_wav: Path, has_audio: bool = 
 def build(src: str, edl: EDL, out_path: Path, *, sfx_events: list[Sfx], music: Path | None,
           music_db: float = -20, narration: Path | None = None, target_lufs: float = -14.0,
           has_audio: bool = True, denoise: bool = True, src_offset: float = 0.0,
-          voice_chain: bool = True) -> Path:
+          voice_chain: bool = True, preserve_level: bool = False) -> Path:
     """`src` is either the source video (src_offset=0) or a master voice track starting at
     src_offset seconds of the source, already cleaned (voice_chain=False)."""
     timed = [sg for sg in edl.segments if sg.kind != "still"]
@@ -101,7 +101,9 @@ def build(src: str, edl: EDL, out_path: Path, *, sfx_events: list[Sfx], music: P
                 parts.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{d + lead:.4f}[s{k}]")
         elif has_audio:
             a0 = max(0.0, seg.src_start - span0 - lead)
-            parts.append(f"[0:a]aresample=48000,aformat=channel_layouts=stereo,atrim=start={a0:.4f}:"
+            prepare = ("aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad"
+                       if preserve_level else "aresample=48000,aformat=channel_layouts=stereo")
+            parts.append(f"[0:a]{prepare},atrim=start={a0:.4f}:"
                          f"end={seg.src_end - span0:.4f},asetpts=PTS-STARTPTS[s{k}]")
         else:
             parts.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{d + lead:.4f}[s{k}]")
@@ -144,9 +146,14 @@ def build(src: str, edl: EDL, out_path: Path, *, sfx_events: list[Sfx], music: P
     else:
         out_label = "[voice]"
 
+    mix_args = [*inputs, "-filter_complex", ";".join(parts), "-map", out_label, "-t", f"{edl.duration:.4f}",
+                "-ar", "48000", "-ac", "2"]
+    if preserve_level:
+        ffmpeg(*mix_args, "-c:a", "aac", "-b:a", "192k", str(out_path))
+        return out_path
+
     raw = out_path.with_suffix(".raw.wav")
-    ffmpeg(*inputs, "-filter_complex", ";".join(parts), "-map", out_label, "-t", f"{edl.duration:.4f}",
-           "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(raw))
+    ffmpeg(*mix_args, "-c:a", "pcm_s16le", str(raw))
 
     # Two-pass EBU R128 normalisation to the platform target.
     probe_cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(raw), "-af",

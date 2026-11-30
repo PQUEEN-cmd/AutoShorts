@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Link2, Loader2, Sparkles } from "lucide-react";
 import { api, type Account } from "../api";
 import { useApi } from "../hooks";
@@ -22,6 +23,9 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
   const [credit, setCredit] = useState("");
   const [niche, setNiche] = useState("");
   const [hinglish, setHinglish] = useState(false);
+  const [gaming, setGaming] = useState(false);
+  const navigate = useNavigate();
+  const [renderMode, setRenderMode] = useState<"manual" | "batch">("batch");
   const [auto, setAuto] = useState(false);
   const [top, setTop] = useState(3);
   const [pages, setPages] = useState<number[]>([]);
@@ -35,14 +39,17 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
     if (!attest) { setNudge(true); return; }   // ask, rather than a mysteriously disabled button
     setBusy(true);
     try {
-      await api.post("/quick", {
-        url, rights_type: rights, attest, proof_url: proof, credit_text: credit, niche,
-        caption_script: hinglish ? "latin" : "native", accounts: pages, auto_publish: auto, auto_publish_top: top,
+      const result = await api.post<{ video: { id: number; render_mode: string } }>("/quick", {
+        url, rights_type: rights, attest, proof_url: proof, credit_text: credit, niche: gaming ? "gaming" : niche, language: gaming ? "th" : "auto",
+        caption_script: !gaming && hinglish ? "latin" : "native", accounts: pages, render_mode: renderMode,
+        auto_publish: renderMode === "batch" && !gaming && auto, auto_publish_top: top,
       });
-      toast("ok", "Queued. Clips will appear in Review as they're ready.");
+      const manual = result.video.render_mode === "manual";
+      toast("ok", manual ? "Preview the moments here after analysis." : "Clips will appear in Review as they're ready.");
       setUrl("");
       setAttest(false);
       onQueued?.();
+      if (manual) navigate(`/videos/${result.video.id}`);
     } catch (err) {
       toast("err", (err as Error).message);
     } finally {
@@ -64,6 +71,15 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
         </button>
       </div>
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line bg-raised/50 px-5 py-3 text-sm">
+        <select className="input !w-auto !py-1.5" aria-label="Editing mode" value={gaming ? "gaming" : "standard"} onChange={(e) => { setGaming(e.target.value === "gaming"); setRenderMode(e.target.value === "gaming" ? "manual" : "batch"); setAuto(false); }}>
+          <option value="standard">Standard / Podcast</option><option value="gaming">Gaming (ไทย) — experimental</option>
+        </select>
+        <select className="input !w-auto !py-1.5" aria-label="Rendering mode" value={renderMode}
+          onChange={(e) => { setRenderMode(e.target.value === "manual" ? "manual" : "batch"); setAuto(false); }}>
+          <option value="manual">Manual review · render selected clips</option>
+          <option value="batch">Batch · render all variants</option>
+        </select>
+        {gaming && <span className="text-xs text-mute">Thai speech and full game frame. Enable Adaptive gameplay vision in Settings for silent footage and visual moments.</span>}
         <select className="input !w-auto !py-1.5" value={rights} onChange={(e) => setRights(e.target.value)} aria-label="Rights">
           {RIGHTS.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
         </select>
@@ -86,7 +102,7 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
             <input className="input" value={niche} onChange={(e) => setNiche(e.target.value)} placeholder="business, fitness…" /></label>
           {more && (
             <>
-              <div className="flex items-end md:col-span-2"><Toggle checked={auto} onChange={setAuto} label={<span>Hands-off: post the best {top} clips automatically</span>} /></div>
+              {renderMode === "batch" && !gaming && <div className="flex items-end md:col-span-2"><Toggle checked={auto} onChange={setAuto} label={<span>Hands-off: post the best {top} clips automatically</span>} /></div>}
               <label><span className="label">Clips to auto-post</span>
                 <input type="number" min={1} max={10} className="input" value={top} onChange={(e) => setTop(Number(e.target.value))} /></label>
               <div className="md:col-span-2">

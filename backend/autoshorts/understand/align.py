@@ -91,7 +91,7 @@ def align_ranges(wav_path, transcript_path, ranges: list[tuple[float, float]], l
 
     from ..media import load_wav_mono
 
-    data = json.loads(Path(transcript_path).read_text())
+    data = json.loads(Path(transcript_path).read_text(encoding="utf-8"))
     words = data["words"]
     audio, sr = load_wav_mono(wav_path)
     total = {"aligned": 0, "kept": 0, "shift_ms": []}
@@ -108,7 +108,7 @@ def align_ranges(wav_path, transcript_path, ranges: list[tuple[float, float]], l
             total["shift_ms"].append(st["shift_ms"])
     data["words"] = words
     data["aligned"] = True
-    Path(transcript_path).write_text(json.dumps(data, ensure_ascii=False))
+    Path(transcript_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     unload()
     total["shift_ms"] = round(sum(total["shift_ms"]) / len(total["shift_ms"]), 1) if total["shift_ms"] else 0
     return total

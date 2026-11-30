@@ -52,7 +52,8 @@ def _mlx_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict
     # A punctuated prompt keeps Whisper writing punctuation on fast, run-on speech.
     kwargs = dict(path_or_hf_repo=model, word_timestamps=True, verbose=None, language=language,
                   condition_on_previous_text=False,
-                  initial_prompt="Hello, and welcome back. Today we're talking about it. Right? Yes! Let's go.")
+                  initial_prompt=("พูดภาษาไทยตามเสียงจริง รวมคำอุทานและคำภาษาอังกฤษ" if language == "th" else
+                                  "Hello, and welcome back. Today we're talking about it. Right? Yes! Let's go."))
     params = inspect.signature(mlx_whisper.transcribe).parameters
     if "hallucination_silence_threshold" in params:
         kwargs["hallucination_silence_threshold"] = 2.0
@@ -62,45 +63,76 @@ def _mlx_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict
 _fw_cache: dict = {}
 
 
-def _fw_model(name: str):
-    """faster-whisper on the GPU when there is one (CUDA, float16), otherwise CPU int8."""
+def _fw_device() -> tuple[str, str]:
+    import ctranslate2
+
+    from ..performance import profile
+
+    try:
+        if ctranslate2.get_cuda_device_count():
+            compute = profile(settings.get("performance_mode")).whisper_compute
+            supported = ctranslate2.get_supported_compute_types("cuda")
+            return "cuda", compute if compute in supported else "default"
+    except RuntimeError:
+        log.debug("CUDA capability query failed", exc_info=True)
+    return "cpu", "int8"
+
+
+def _fw_model(name: str, device: str, compute: str):
     from faster_whisper import WhisperModel
 
-    if name not in _fw_cache:
-        try:
-            import ctranslate2
-
-            cuda = ctranslate2.get_cuda_device_count() > 0
-        except Exception:
-            cuda = False
+    key = (name, device, compute)
+    if key not in _fw_cache:
         _fw_cache.clear()
-        _fw_cache[name] = WhisperModel(name, device="cuda" if cuda else "cpu",
-                                       compute_type="float16" if cuda else "int8")
-    return _fw_cache[name]
+        gc.collect()
+        _fw_cache[key] = WhisperModel(name, device=device, compute_type=compute)
+    return _fw_cache[key]
 
 
-def _faster_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict:
+def _faster_engine(inference: dict):
+    from ..performance import is_oom
 
-    name = "large-v3-turbo" if "turbo" in model else "small"
-    wm = _fw_model(name)
-    segments, info = wm.transcribe(chunk, word_timestamps=True, language=language, condition_on_previous_text=False)
-    segs = []
-    for s in segments:
-        segs.append({"start": s.start, "end": s.end, "text": s.text,
-                     "words": [{"word": w.word, "start": w.start, "end": w.end, "probability": w.probability}
-                               for w in (s.words or [])]})
-    return {"language": info.language, "segments": segs}
+    device, compute = _fw_device()
+    inference.update(backend="faster-whisper", device=device, compute_type=compute, gpu_oom_fallback=False)
+
+    def run(chunk: np.ndarray, name: str, language: str | None) -> dict:
+        wm = _fw_model(name, device, compute)
+        segments, info = wm.transcribe(chunk, word_timestamps=True, language=language, condition_on_previous_text=False)
+        segs = []
+        for s in segments:
+            segs.append({"start": s.start, "end": s.end, "text": s.text,
+                         "words": [{"word": w.word, "start": w.start, "end": w.end, "probability": w.probability}
+                                   for w in (s.words or [])]})
+        return {"language": info.language, "segments": segs}
+
+    def transcribe_chunk(chunk: np.ndarray, model: str, language: str | None) -> dict:
+        nonlocal device, compute
+        name = model if Path(model).is_dir() else "large-v3-turbo" if "turbo" in model else "small"
+        try:
+            return run(chunk, name, language)
+        except (RuntimeError, MemoryError) as exc:
+            if device != "cuda" or not is_oom(exc):
+                raise
+            log.warning("Whisper GPU memory exhausted; using CPU int8 for the rest of this video")
+        # Leave the exception handler first so its traceback no longer holds the failed model.
+        _release()
+        device, compute = "cpu", "int8"
+        inference.update(device=device, compute_type=compute, gpu_oom_fallback=True)
+        return run(chunk, name, language)
+
+    return transcribe_chunk
 
 
-def _engine():
+def _engine(inference: dict):
     try:
         import mlx_whisper  # noqa: F401
+        inference.update(backend="mlx-whisper")
         return _mlx_transcribe
     except ImportError:
         pass
     try:
         import faster_whisper  # noqa: F401
-        return _faster_transcribe
+        return _faster_engine(inference)
     except ImportError as exc:
         raise RuntimeError("No Whisper engine installed (mlx-whisper on Apple silicon, or faster-whisper)") from exc
 
@@ -137,11 +169,20 @@ def allowed_language(detected: str | None) -> str:
 
 def transcribe(wav_path: str | Path, out_path: str | Path, language: str | None = None,
                progress: Callable[[float, str], None] | None = None) -> dict:
+    try:
+        return _transcribe(wav_path, out_path, language, progress)
+    finally:
+        _release()
+
+
+def _transcribe(wav_path: str | Path, out_path: str | Path, language: str | None,
+                progress: Callable[[float, str], None] | None) -> dict:
     audio, sr = load_wav_mono(wav_path)
     if sr != 16000:
         raise ValueError("expected 16 kHz audio")
     model = settings.get("whisper_model")
-    engine = _engine()
+    inference = {}
+    engine = _engine(inference)
     points = _split_points(audio, sr)
     words: list[dict] = []
     detected = language
@@ -167,10 +208,9 @@ def transcribe(wav_path: str | Path, out_path: str | Path, language: str | None 
                     continue  # overlap at chunk boundary
                 add_word(words, text, s, e, float(w.get("probability", 1.0)))
     _drop_repetition_loops(words)
-    data = {"language": detected or "en", "duration": len(audio) / sr, "words": words,
+    data = {"language": detected or "en", "duration": len(audio) / sr, "words": words, "inference": inference,
             "sentences": build_sentences(words)}
-    Path(out_path).write_text(json.dumps(data, ensure_ascii=False))
-    _release()
+    Path(out_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     if progress:
         progress(1.0, f"transcribed {len(words)} words")
     return data
