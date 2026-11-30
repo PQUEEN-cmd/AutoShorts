@@ -13,19 +13,19 @@ from dataclasses import asdict
 from pathlib import Path
 
 
-def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str):
+def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str, *, selection_only: bool = False):
     # A fresh spawned process and database isolate caches, profiles, queues and owner reviews.
     with tempfile.TemporaryDirectory(prefix="studio-", dir=folder) as home:
         os.environ.update(AUTOSHORTS_HOME=home, HF_HUB_OFFLINE="1")
         import psutil
-        from sqlmodel import select
+        from sqlmodel import col, select
 
         from . import llm, settings
         from .db import engine, init_db, save, session
         from .gaming import AI_COMEDY_VERSION
         from .jobs import queue
         from .media import ffmpeg_bin, probe, run
-        from .models import Clip, Job, Source, Video
+        from .models import Clip, Job, Moment, Source, Video
         from .performance import gpu_stats
         from .studio_metrics import report
 
@@ -53,6 +53,9 @@ def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str
                     if state.status != "done":
                         result["job_error"] = state.error or state.status
                         break
+                if selection_only:
+                    # The process_video job has finished mining. Its render jobs stay in this disposable database.
+                    break
             result["wall_s"] = time.perf_counter() - start
             with session() as s:
                 video = s.get(Video, vid.id)
@@ -61,17 +64,23 @@ def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str
                 result["variants"] = [{"id": c.id, "variant": c.variant, "status": c.status,
                                        "moment_id": c.moment_id, "source_start_s": c.start_s,
                                        "source_end_s": c.end_s} for c in clips]
+                if selection_only:
+                    top = s.exec(select(Moment).where(Moment.video_id == vid.id)
+                                 .order_by(col(Moment.final_score).desc(), Moment.id).limit(5)).all()
+                    result["top_five"] = [{"start_s": m.start_s, "end_s": m.end_s, "score": m.final_score} for m in top]
                 if video.transcript_path:
                     data = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
                     result["inference"] = data.get("inference")
-                    result["words"] = [{k: w[k] for k in ("w", "s", "e")} for w in data["words"]]
+                    if not selection_only:
+                        result["words"] = [{k: w[k] for k in ("w", "s", "e")} for w in data["words"]]
         except Exception as exc:
             result["job_error"] = str(exc)
             raise
         finally:
             (folder / f"{mode}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             engine().dispose()
-        if result.get("job_error") or result["status"] not in {"ready", "skipped"}:
+        complete = {"ready", "skipped", "rendering"} if selection_only else {"ready", "skipped"}
+        if result.get("job_error") or result["status"] not in complete:
             raise RuntimeError(f"{mode} trial incomplete; inspect {mode}.json")
 
 
