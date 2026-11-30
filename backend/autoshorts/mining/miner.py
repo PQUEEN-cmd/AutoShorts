@@ -228,7 +228,7 @@ def weighted(scores: MomentScore, weights: dict[str, float]) -> float:
     return round(sum(getattr(scores, k) * v for k, v in weights.items()), 3)
 
 
-def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> list[Moment]:
+def mine(video: Video, src: Source, progress: Callable[[float, str], None], *, persist: bool = True) -> list[Moment]:
     timeline = json.loads(Path(video.timeline_path).read_text(encoding="utf-8"))
     transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
     from ..gaming import is_gaming
@@ -391,10 +391,11 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
             features=features, status="selected",
         )
         m.predicted_score = predict_moment(m)
-        with session() as s:
-            s.add(m)
-            s.commit()
-            s.refresh(m)
+        if persist:
+            with session() as s:
+                s.add(m)
+                s.commit()
+                s.refresh(m)
         moments.append(m)
     llm.unload()
     return moments

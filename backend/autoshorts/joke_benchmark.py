@@ -48,8 +48,8 @@ def initialize(folder, recordings):
     manifest = []
     for day, path in items:
         info = probe(path)
-        if not info.width or not info.has_audio or not math.isfinite(info.duration) or info.duration <= 0:
-            raise ValueError(f"Expected a video with an audio track and known duration: {path}")
+        if not info.width or not math.isfinite(info.duration) or info.duration <= 0:
+            raise ValueError(f"Expected a video with known duration: {path}")
         manifest.append(dict(day=day, path=str(path), sha256=digest(path), duration_s=info.duration,
                              split="holdout" if day == items[-1][0] else "dev"))
     if len({r["sha256"] for r in manifest}) != 3:
@@ -167,18 +167,31 @@ def run_split(folder, output, model, profile, split, visual_scan=False):
         if worker.exitcode != 0:
             raise RuntimeError(f"{day}: selection failed; inspect {dest}. No split score was issued.")
         trial = read_json(dest / f"{profile}.json")
+        if trial.get("visual_scan_enabled") is not visual_scan:
+            raise ValueError(f"{day}: worker ran a different visual scan setting")
         result = score(item["jokes"], trial["top_five"])
+        stages = [s["details"] for s in trial["performance"]["stages"]]
+        rss = [s["sampled_tree_rss_mib"] for s in stages if s.get("sampled_tree_rss_mib") is not None]
+        gpu = [v for s in stages for v in (s.get("sampled_device_used_mib") or {}).values()]
         results.append({"day": day, "pipeline_status": trial["status"], "message": trial.get("message"),
-                        "wall_s": trial["wall_s"], **result})
+                        "source_duration_s": item["duration_s"], "wall_s": trial["wall_s"],
+                        "sampled_peak_tree_rss_mib": max(rss, default=None),
+                        "sampled_peak_device_used_mib": max(gpu, default=None), **result})
     hits, total = sum(r["hits"] for r in results), sum(r["labelled"] for r in results)
     by_kind = {}
     details = [{"day": r["day"], **row} for r in results for row in r["details"]]
     for kind in KINDS:
         group = [d for d in details if d["kind"] == kind]
         by_kind[kind] = {"hits": sum(d["result"] == "hit" for d in group), "labelled": len(group)}
+    negatives = [r for r in results if not r["labelled"]]
+    negative_seconds = sum(r["source_duration_s"] for r in negatives)
+    false_positives = sum(r["returned"] for r in negatives)
     report = {"dataset_sha256": lock["dataset_sha256"], "studio_version": trial["studio_version"],
               "model": model.name, "profile": profile, "visual_scan_enabled": visual_scan, "split": split, "top_k": TOP_K, "min_iou": MIN_IOU,
               "hits": hits, "labelled": total, "recall_at_5": hits / total if total else None,
+              "wall_s": sum(r["wall_s"] for r in results),
+              "false_positives_on_negative_files": false_positives, "negative_seconds": negative_seconds,
+              "fp_per_negative_hour": false_positives * 3600 / negative_seconds if negative_seconds else None,
               "by_kind": by_kind, "recordings": results}
     fields = ["day", *FIELDS, "result", "rank", "iou", "ai_start_s", "ai_end_s", "start_delta_s", "end_delta_s"]
     with (output / "jokes.csv").open("x", newline="", encoding="utf-8-sig") as stream:

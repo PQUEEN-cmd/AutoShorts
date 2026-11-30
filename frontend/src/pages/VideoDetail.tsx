@@ -79,7 +79,7 @@ export default function VideoDetail() {
       <div className="grid gap-6 xl:grid-cols-[1fr_420px]">
         <div className="space-y-6">
           <Card title={`Moments found (${v.moments?.length || 0})`} pad={false}>
-            {!v.moments?.length ? <div className="p-5 text-sm text-dim">Moments appear once the video has been transcribed and scored.</div> : (
+            {!v.moments?.length ? <div className="p-5 text-sm text-dim">{v.status === "ready" ? "No moments selected for review." : "Waiting for analysis."}</div> : (
               <ul className="divide-y divide-line">
                 {v.moments.map((m) => (
                   <li key={m.id} className="px-5 py-3">
@@ -89,7 +89,10 @@ export default function VideoDetail() {
                         <div className="mt-0.5 text-xs text-mute">{fmt.dur(m.start_s)} – {fmt.dur(m.end_s)} · {m.hook_style?.replace(/_/g, " ")}</div>
                         <p className="mt-1.5 line-clamp-2 text-sm text-dim">{m.text}</p>
                       </div>
-                      <Score value={m.final_score} />
+                      {m.meta?.visual_candidate ? <div className="text-right text-xs text-dim">
+                        {typeof m.meta.visual_anomaly === "number" && <div>ความผิดปกติของภาพ {m.meta.visual_anomaly.toFixed(2)}</div>}
+                        <div>ความตลก · รอรีวิว</div>
+                      </div> : <Score value={m.final_score} />}
                     </div>
                   </li>
                 ))}

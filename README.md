@@ -27,7 +27,9 @@ No subscriptions. No per-minute credits. No uploads to anyone's cloud.
 
 ---
 
-## AI Comedy Studio V0.1.0.4
+## AI Comedy Studio V0.1.1 — Adaptive Gameplay Vision
+
+[วิธีเปิดใช้และผลทดสอบ P0](docs/adaptive-gameplay-vision.md) รองรับมุกภาพสั้น ไฟล์ไม่มีแทร็กเสียง และคลิปที่ต้องเก็บเสียงเกมต้นฉบับ
 
 [ชุดทดสอบมุกของช่องควีนบน Windows](docs/queen-joke-benchmark.md) วัดว่า AI เลือกมุกที่เจ้าของช่องอยากลงได้กี่มุกใน 5 อันดับแรก พร้อมดูช่วงที่พลาดจากฟุตเทจต้นฉบับ
 

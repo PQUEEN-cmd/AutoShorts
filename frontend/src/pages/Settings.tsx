@@ -68,7 +68,7 @@ export default function Settings() {
                 <Field label="Model name" hint="e.g. qwen3:8b in Ollama"><input className="input" value={s.llm_server_model || ""} onChange={str("llm_server_model")} /></Field>
               </div>
             )}
-            <Toggle checked={!!s.visual_scan_enabled} onChange={(v) => set("visual_scan_enabled", v)} label="Experimental gaming visual scan (motion only; manual review)" />
+            <Toggle checked={!!s.visual_scan_enabled} onChange={(v) => set("visual_scan_enabled", v)} label="Adaptive gameplay vision (local screening, manual review)" />
             <Field label="Performance mode" hint="Eco/Balanced limit concurrent worker jobs and LLM requests; Gaming candidate and render limits also apply.">
               <select className="input" value={s.performance_mode || "balanced"} onChange={str("performance_mode")}>
                 <option value="eco">Eco — lower memory</option><option value="balanced">Balanced — recommended</option><option value="maximum">Maximum — higher workload</option>

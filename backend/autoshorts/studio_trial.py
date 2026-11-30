@@ -104,8 +104,8 @@ def main():
     if not all(math.isfinite(v) for v in (args.start, args.seconds)) or args.start < 0 or args.seconds <= 0:
         parser.error("invalid source range")
     media = probe(source)
-    if not media.width or not media.has_audio or args.start >= media.duration:
-        parser.error("a video range with audio is required")
+    if not media.width or args.start >= media.duration:
+        parser.error("a video range is required")
     folder.mkdir(parents=True)
     modes = ["eco", "balanced"] if args.profile == "both" else [args.profile]
     failures = []
@@ -114,7 +114,7 @@ def main():
         if args.start or args.seconds < media.duration:
             sample = Path(temp) / "sample.mkv"
             ffmpeg("-ss", str(args.start), "-i", str(source), "-t", str(args.seconds),
-                   "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", str(sample))
+                   "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(sample))
         manifest = {"source_name": source.name, "source_bytes": source.stat().st_size,
                     "owner_checks": [{"scene": scene, "sample_time_s": None, "expected_thai": "",
                                       "eco_error": None, "balanced_error": None, "timing_notes": ""}

@@ -63,7 +63,8 @@ def test_rejects_incomplete_or_invalid_annotations(tmp_path, row):
         bench.read_jokes(sheet, 60)
 
 
-def test_seal_is_immutable_and_holdout_uses_only_its_own_source(kit, tmp_path, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_seal_is_immutable_and_holdout_uses_only_its_own_source(kit, tmp_path, monkeypatch, enabled):
     folder, inputs = kit
     with pytest.raises(ValueError, match="unfinished"):
         bench.seal(folder)
@@ -82,9 +83,10 @@ def test_seal_is_immutable_and_holdout_uses_only_its_own_source(kit, tmp_path, m
     class Worker:
         def __init__(self, target, args, kwargs):
             source, _, profile, dest, _ = args
-            assert kwargs == {"selection_only": True}
+            assert kwargs == {"selection_only": True, "visual_scan": enabled}
             called.append(source)
-            bench.write_json(dest / f"{profile}.json", dict(top_five=[], status="ready", wall_s=1, studio_version="test"))
+            bench.write_json(dest / f"{profile}.json", dict(top_five=[], status="ready", wall_s=1, studio_version="test",
+                                                        performance={"stages": []}, visual_scan_enabled=enabled))
             self.exitcode = 0
 
         def start(self):
@@ -94,14 +96,16 @@ def test_seal_is_immutable_and_holdout_uses_only_its_own_source(kit, tmp_path, m
             pass
 
     monkeypatch.setattr(bench.mp, "get_context", lambda _: SimpleNamespace(Process=Worker))
-    report = bench.run_split(folder, tmp_path / "after", tmp_path, "eco", "holdout")
+    report = bench.run_split(folder, tmp_path / "after", tmp_path, "eco", "holdout", enabled)
     assert report["dataset_sha256"] == locked
     assert called == [inputs[0][1]]
     assert report["recall_at_5"] is None
     assert report["labelled"] == 0
+    assert report["visual_scan_enabled"] is enabled
+    assert report["fp_per_negative_hour"] == 0
     assert "2026-02-01" not in json.dumps(report)
     with pytest.raises(ValueError, match="new run directory"):
-        bench.run_split(folder, tmp_path / "after", tmp_path, "eco", "holdout")
+        bench.run_split(folder, tmp_path / "after", tmp_path, "eco", "holdout", enabled)
     lock = bench.read_json(folder / "reference.json")
     lock["recordings"][0]["jokes"] = []
     bench.write_json(folder / "reference.json", lock)

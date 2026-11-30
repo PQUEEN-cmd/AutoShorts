@@ -200,31 +200,28 @@ class Master:
         return tr[lo]
 
 
-def _master_key(moment: Moment, layout: str, a: float, b: float) -> str:
-    return f"{layout}:{round(a, 1)}:{round(b, 1)}:v2"
-
-
 def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, float],
-                  progress: Callable[[float, str], None], timing: dict | None = None) -> Master:
+                  progress: Callable[[float, str], None], timing: dict | None = None, *, game_audio: bool = False) -> Master:
     """Reuse a cached master covering `need` (source seconds) or build one."""
     from ..db import session
 
+    version = "game-audio-v1" if game_audio else "v2"
     for key, m in ((moment.meta or {}).get("masters") or {}).items():
         # (a few frames of tolerance: cut ranges round to the millisecond and can sit just outside)
-        if key.startswith(f"{layout}:") and key.endswith(":v2") and m["span0"] <= need[0] + 0.15 and m["span1"] >= need[1] - 0.15 \
+        if key.startswith(f"{layout}:") and key.endswith(f":{version}") and m["span0"] <= need[0] + 0.15 and m["span1"] >= need[1] - 0.15 \
                 and Path(m["path"]).exists() and Path(m["audio"]).exists():
             if timing is not None:
                 timing["master_cached"] = True
             return Master(**m)
     dur = probe(video.file_path).duration or (need[1] + MARGIN)
     a, b = max(0.0, need[0] - MARGIN), min(dur, need[1] + MARGIN)
-    master = build_master(video, moment, layout, a, b, progress)
+    master = build_master(video, moment, layout, a, b, progress, game_audio=game_audio)
     with session() as s:
         mm = s.get(Moment, moment.id)
         if mm is not None:
             meta = dict(mm.meta or {})
             masters = dict(meta.get("masters") or {})
-            masters[_master_key(moment, layout, a, b)] = asdict(master)
+            masters[f"{layout}:{round(a, 1)}:{round(b, 1)}:{version}"] = asdict(master)
             meta["masters"] = masters
             mm.meta = meta
             s.add(mm)
@@ -234,7 +231,7 @@ def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, 
 
 
 def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: float,
-                 progress: Callable[[float, str], None]) -> Master:
+                 progress: Callable[[float, str], None], *, game_audio: bool = False) -> Master:
     t0 = time.time()
     fps = float(settings.get("fps") or 30)
     pr = probe(video.file_path)
@@ -246,7 +243,11 @@ def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: fl
     vpath, apath = out_dir / f"{stem}.mp4", out_dir / f"{stem}.wav"
 
     # Voice: cleaned once here; the assembly only cuts and mixes it.
-    A.master_voice(video.file_path, a, b, apath, has_audio=pr.has_audio)
+    if game_audio:
+        # Mix the selected intervals directly from the original game track.
+        apath = Path(video.file_path)
+    else:
+        A.master_voice(video.file_path, a, b, apath, has_audio=pr.has_audio)
     if faceless:
         # Faceless videos are already 9:16, drawn and graded: no tracking or reframing to do, so the
         # assembly reads the faceless video itself (offset by span0) instead of a re-encoded copy.
@@ -402,11 +403,14 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     need = (min(s.src_start for s in timed), max(s.src_end for s in timed))
     master_timing = {"master_cached": False}
     master_start = time.perf_counter()
-    master = ensure_master(video, moment, spec.layout or "auto", need, progress, timing=master_timing)
+    meta = moment.meta or {}
+    game_audio = gaming and (meta.get("source_game_audio") or meta.get("visual_candidate")
+                             or settings.get("visual_scan_enabled"))
+    master = ensure_master(video, moment, spec.layout or "auto", need, progress, timing=master_timing, game_audio=game_audio)
     master_s = time.perf_counter() - master_start
 
     progress(0.42, "planning edit")
-    model = _cached_plan(moment, edl, spec, src, video.language or "en")
+    model = None if meta.get("visual_candidate") else _cached_plan(moment, edl, spec, src, video.language or "en")
     hook_s = float(settings.get("hook_seconds"))
     try:
         stress_list = json.loads(Path(video.timeline_path).read_text(encoding="utf-8")).get("stress") or []
@@ -435,9 +439,13 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     music_on = settings.get("music_enabled") or (faceless and settings.get("faceless_music"))
     music = A.pick_music(mood, moment.id or 0) if music_on and mood != "none" else None
     audio_path = tmp / "audio.m4a"
+    if game_audio:
+        tl.sfx = []
+        music = None
     A.build(master.audio, edl, audio_path, sfx_events=tl.sfx, music=music,
             music_db=float(settings.get("music_volume_db")), narration=narration,
-            target_lufs=float(settings.get("target_lufs")), has_audio=True, src_offset=master.span0,
+            target_lufs=float(settings.get("target_lufs")), has_audio=probe(video.file_path).has_audio if game_audio else True,
+            src_offset=0 if game_audio else master.span0, preserve_level=game_audio,
             voice_chain=False)
 
     from .burn import merged
@@ -584,7 +592,7 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     elapsed = time.time() - t_start
     log.info("assembled %s (%s, %.1fs) in %.1fs", out_path.name, quality, duration, elapsed)
     return {
-        **master_timing, "master_s": round(master_s, 4), "encoder": encoder[1],
+        **master_timing, "source_game_audio": bool(game_audio), "master_s": round(master_s, 4), "encoder": encoder[1],
         "duration": duration, "frames": n_frames, "edl": edl.to_json(), "layouts": layouts,
         "face_in_frame": master.face_ok,
         "words": [[w.index, w.text, round(w.start, 3), round(w.end, 3), w.prob] for w in edl.words],

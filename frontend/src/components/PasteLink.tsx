@@ -68,7 +68,7 @@ export function PasteLink({ onQueued }: { onQueued?: () => void }) {
         <select className="input !w-auto !py-1.5" aria-label="Editing mode" value={gaming ? "gaming" : "standard"} onChange={(e) => { setGaming(e.target.value === "gaming"); setAuto(false); }}>
           <option value="standard">Standard / Podcast</option><option value="gaming">Gaming (ไทย) — experimental</option>
         </select>
-        {gaming && <span className="text-xs text-mute">Thai speech, full game frame, manual review. Enable experimental visual scan in Settings for speech-sparse footage.</span>}
+        {gaming && <span className="text-xs text-mute">Thai speech, full game frame, manual review. Enable Adaptive gameplay vision in Settings for silent footage and visual moments.</span>}
         <select className="input !w-auto !py-1.5" value={rights} onChange={(e) => setRights(e.target.value)} aria-label="Rights">
           {RIGHTS.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
         </select>

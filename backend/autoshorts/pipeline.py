@@ -160,8 +160,12 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         return measure_stage(ctx, vid, name, enabled=gaming, sample=sample)
 
     # 2. Transcribe (on-device Whisper)
+    from .media import silent_pcm
+
     wav = work / "audio16k.wav"
-    if not valid_cached_audio(wav):
+    visual_enabled = gaming and bool(settings.get("visual_scan_enabled"))
+    no_track = gaming and not probe(video.file_path).has_audio
+    if not no_track and not valid_cached_audio(wav):
         with timed("extract_audio"):
             extract_audio(video.file_path, wav)
     transcript_path = work / "transcript.json"
@@ -172,6 +176,10 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         except (UnicodeError, json.JSONDecodeError):
             log.warning("rebuilding incomplete transcript for video %s", vid)
     cached_transcript = data is not None
+    if no_track or (visual_enabled and data is None and silent_pcm(wav)):
+        data = {"words": [], "sentences": [], "duration": video.duration_s, "language": src.language or "th",
+                "inference": {"skipped": "no_audio_track" if no_track else "silent_pcm"}}
+
     if data is None:
         _set(vid, status="transcribing")
         from .understand.transcribe import diarize, transcribe
@@ -199,6 +207,8 @@ def _process_video(ctx: JobContext, p: dict) -> None:
 
                 data["words"] = romanise_words(data["words"])
                 data["sentences"] = build_sentences(data["words"])
+            if visual_enabled:
+                data["duration"] = video.duration_s
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     else:
@@ -210,10 +220,11 @@ def _process_video(ctx: JobContext, p: dict) -> None:
             data["words"] = punctuate.restore(data["words"], progress=stage("restoring sentences", 0.5, 0.55))
         data["sentences"] = build_sentences(data["words"])     # re-split with the latest rules
         with atomic_output(transcript_path) as tmp:
+            if visual_enabled:
+                data["duration"] = video.duration_s
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     sparse = len(data.get("words", [])) < 40
-    visual_enabled = gaming and bool(settings.get("visual_scan_enabled"))
     if sparse and not visual_enabled:
         _set(vid, status="skipped", error="Enable experimental visual scan for speech-sparse gaming footage" if gaming else "almost no speech found")
         return
@@ -225,7 +236,14 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     timeline_path = work / "timeline.json"
     with timed("timeline") as metrics:
         metrics["asr_cached"] = cached_transcript
-        build_timeline(wav, data, timeline_path)
+        if no_track or (data.get("inference") or {}).get("skipped") == "silent_pcm":
+            from .understand.signals import HOP_S
+
+            with atomic_output(timeline_path) as tmp:
+                tmp.write_text(json.dumps({"duration": video.duration_s, "sentences": [], "energy": [],
+                                           "stress": [], "laughs": [], "hop": HOP_S}), encoding="utf-8")
+        else:
+            build_timeline(wav, data, timeline_path)
     video = _set(vid, timeline_path=str(timeline_path))
 
     # 4. Mine moments (local LLM)
@@ -233,18 +251,29 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     from .mining.miner import mine
 
     with timed("mining", sample=True):
-        moments = [] if sparse else mine(video, src, stage("finding viral moments", 0.55, 0.85 if visual_enabled else 0.95))
+        moments = [] if sparse else mine(video, src, stage("finding viral moments", 0.55, 0.85 if visual_enabled else 0.95), persist=not visual_enabled)
     if visual_enabled:
-        from .visual_scan import mine_visual
+        from .visual_scan import mine_visual, select_moments
 
-        ctx.progress(0.86, "scanning visual motion (experimental)")
+        ctx.progress(0.86, "screening gameplay and refining candidate intervals")
         with timed("visual_scan", sample=True) as metrics:
-            extra = mine_visual(video, moments, data["words"], check_cancel=ctx.check_canceled)
+            extra = mine_visual(video, data["words"], check_cancel=ctx.check_canceled)
             metrics["candidates"] = len(extra)
-            moments.extend(extra)
+            moments = select_moments([*moments, *extra], int(settings.get("moments_per_video")))
+            for m in moments:
+                m.meta = {**m.meta, "source_game_audio": True}
+            with session() as s:
+                s.add_all(moments)
+                s.commit()
+                for m in moments:
+                    s.refresh(m)
     if not moments:
-        _set(vid, status="ready", error="no strong moments found")
-        events.emit("clips_ready", f"No strong moments in “{video.title[:60]}”", level="warning", video_id=vid)
+        if visual_enabled:
+            _set(vid, status="ready", progress=1.0, error="", stage_message="No review candidates")
+        else:
+            _set(vid, status="ready", error="no strong moments found")
+        events.emit("clips_ready", f"No strong moments in “{video.title[:60]}”",
+                    level="info" if visual_enabled else "warning", video_id=vid)
         return
 
     # 5. Precise word timing for the chosen clips (captions on the word, cuts between syllables)
@@ -316,7 +345,7 @@ def render_one(clip: Clip, moment: Moment, video: Video, src: Source, spec, ctx:
     try:
         stats = render(video, src, m, spec, base, caption_edits=clip.caption_edits, progress=prog, burn=False)
         words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
-        passed, results, fits = quality.run(base, stats, m, src, words)
+        passed, results, fits = quality.run(base, stats, m, src, words, source_path=video.file_path)
     except Exception as exc:
         clip.status, clip.error, clip.qc_passed = "failed", f"{type(exc).__name__}: {exc}"[:2000], False
         return save(clip)

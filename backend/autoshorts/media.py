@@ -126,6 +126,15 @@ def valid_cached_audio(path: Path) -> bool:
         return False
 
 
+def silent_pcm(path: Path) -> bool:
+    """Check the 16-bit ASR proxy for digital silence with bounded memory."""
+    with wave.open(str(path), "rb") as wav:
+        while block := wav.readframes(65536):
+            if block.count(0) != len(block):
+                return False
+    return True
+
+
 def load_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
     with wave.open(str(path), "rb") as w:
         sr, n, channels = w.getframerate(), w.getnframes(), w.getnchannels()
@@ -205,9 +214,10 @@ def video_encoder_args(preference: str = "auto", bitrate: str = "10M") -> list[s
     return ["-c:v", "h264"]
 
 
-def loudness(path: str | Path) -> dict:
+def loudness(path: str | Path, *, start: float = 0, seconds: float | None = None) -> dict:
     """Integrated loudness (LUFS) and true peak (dBTP) via ebur128."""
-    proc = ffmpeg("-i", str(path), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-", check=False)
+    region = ["-ss", str(start), "-t", str(seconds)] if seconds is not None else []
+    proc = ffmpeg(*region, "-i", str(path), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-", check=False)
     err = proc.stderr or ""
     summary = err[err.rfind("Summary:"):] if "Summary:" in err else err
     i = re.search(r"I:\s+(-?[\d.]+|-inf)\s+LUFS", summary)
