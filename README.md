@@ -13,7 +13,7 @@ No subscriptions. No per-minute credits. No uploads to anyone's cloud.
   <img alt="Windows" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white" />
   <img alt="Linux" src="https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black" />
   <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" />
-  <a href="https://github.com/shubhxtech/AutoShorts/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shubhxtech/AutoShorts/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/PQUEEN-cmd/AutoShorts/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PQUEEN-cmd/AutoShorts/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-22C55E" /></a>
   <img alt="Local AI" src="https://img.shields.io/badge/AI-100%25%20local-FF2E63" />
   <a href="https://github.com/shubhxtech/AutoShorts/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/shubhxtech/AutoShorts?style=social" /></a>
@@ -26,6 +26,10 @@ No subscriptions. No per-minute credits. No uploads to anyone's cloud.
 </div>
 
 ---
+
+## AI Comedy Studio V0.1.0.2
+
+The development branch supports local Thai gaming edits. See the [benchmark commands, measured results and remaining validation](docs/ai-comedy-benchmark.md) for Windows and the 8 GB GPU profile.
 
 ## What it does
 

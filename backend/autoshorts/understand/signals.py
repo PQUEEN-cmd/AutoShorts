@@ -11,6 +11,7 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
+from unicodedata import category
 
 import numpy as np
 
@@ -42,15 +43,21 @@ LAUGH_MARKERS = re.compile(r"\b(ha(ha)+|lol|laughs?|laughter|haha)\b|\[laugh|\(l
 
 
 def norm_word(w: str) -> str:
-    return re.sub(r"[^\w\u0900-\u097F']+", "", w.lower())
+    return "".join(c for c in w.lower() if c.isalnum() or c in "_'" or category(c).startswith("M")
+                   or "\u0900" <= c <= "\u097f")
 
 
 def energy_curve(audio: np.ndarray, sr: int, hop_s: float = HOP_S) -> np.ndarray:
     hop = int(sr * hop_s)
     n = len(audio) // hop
     frames = audio[: n * hop].reshape(n, hop)
-    rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-10)
-    return 20 * np.log10(rms + 1e-10)
+    # Bound the squared-sample temporary even for multi-hour recordings.
+    block = max(1, (1 << 20) // hop)
+    energy = np.empty(n, dtype=np.result_type(audio.dtype, np.float32))
+    for i in range(0, n, block):
+        rms = np.sqrt((frames[i:i + block] ** 2).mean(axis=1) + 1e-10)
+        energy[i:i + block] = 20 * np.log10(rms + 1e-10)
+    return energy
 
 
 def laughter_times(audio: np.ndarray, sr: int, words: list[dict], energy_db: np.ndarray) -> list[float]:

@@ -63,6 +63,8 @@ class FrameReader:
         size = self.w * self.h * 3
         buf = self.proc.stdout.read(size)
         if len(buf) < size:
+            if self.proc.wait() != 0 or buf:
+                raise RuntimeError(f"decoder produced no complete frame at {self.start + self.n / self.fps:.3f}s")
             self.eof = True
             return False
         self.cur = np.frombuffer(buf, np.uint8).reshape(self.h, self.w, 3)
@@ -75,7 +77,7 @@ class FrameReader:
             if not self._read():
                 break
         if self.cur is None:
-            return np.zeros((self.h, self.w, 3), np.uint8)
+            raise RuntimeError(f"decoder produced no frames at {self.start:.3f}s")
         return self.cur
 
     def close(self) -> None:
@@ -232,8 +234,6 @@ def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, 
 def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: float,
                  progress: Callable[[float, str], None]) -> Master:
     t0 = time.time()
-    transcript = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))
-    words = transcript["words"]
     fps = float(settings.get("fps") or 30)
     pr = probe(video.file_path)
     audio_only = pr.width == 0 or pr.vcodec in ("mjpeg", "png", "")
@@ -254,7 +254,11 @@ def build_master(video: Video, moment: Moment, layout_pref: str, a: float, b: fl
 
     dw, dh = (1080, 1080) if audio_only else _decode_size(pr.width, pr.height)
     camera = None
-    if not audio_only and not faceless:
+    if not audio_only and layout_pref == "fit":
+        # The camera already selects full for portrait and fit for landscape without tracks.
+        camera = Camera(dw, dh, [], [], [], (a, b), prefer="fit")
+    elif not audio_only:
+        words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
         progress(0.05, "tracking faces")
         cuts_rel = scene_cuts(video.file_path, a, b - a)
         analysis = F.analyze(video.file_path, a, b - a, cuts_rel)
@@ -482,8 +486,10 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
                 zoom *= 1.0 + 0.06 * (t - seg.out_start) / max(0.1, seg.duration)
                 if si not in still_cache:
                     rd = FrameReader(master.path, m_t, fps, dec_size)
-                    still_cache[si] = rd.get(m_t).copy()
-                    rd.close()
+                    try:
+                        still_cache[si] = rd.get(m_t).copy()
+                    finally:
+                        rd.close()
                 mframe = still_cache[si]
             else:
                 if si not in readers:

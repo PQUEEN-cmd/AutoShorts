@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from .render.edl import from_ranges
 
+AI_COMEDY_VERSION = "0.1.0.2"
+
 
 def is_gaming(source) -> bool:
     return (getattr(source, "niche", "") or "").strip().lower() == "gaming"

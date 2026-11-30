@@ -14,7 +14,7 @@ from .db import save, session
 from .ingest import listing, viral
 from .ingest.download import download
 from .jobs.queue import JobContext, enqueue, task
-from .media import extract_audio, file_hash, probe
+from .media import atomic_output, extract_audio, file_hash, probe, valid_cached_audio
 from .models import Clip, Job, Moment, Source, Video, utcnow
 from .notify import events
 
@@ -152,10 +152,16 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     gaming = is_gaming(src)
     # 2. Transcribe (on-device Whisper)
     wav = work / "audio16k.wav"
-    if not wav.exists():
+    if not valid_cached_audio(wav):
         extract_audio(video.file_path, wav)
     transcript_path = work / "transcript.json"
-    if not transcript_path.exists():
+    data = None
+    if transcript_path.exists():
+        try:
+            data = json.loads(transcript_path.read_text(encoding="utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            log.warning("rebuilding incomplete transcript for video %s", vid)
+    if data is None:
         _set(vid, status="transcribing")
         from .understand.transcribe import diarize, transcribe
 
@@ -163,25 +169,25 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         from . import llm
 
         llm.unload()
-        data = transcribe(wav, transcript_path, language=lang, progress=stage("transcribing", 0.2, 0.5))
-        data = diarize(wav, data)
-        from .understand import punctuate
+        with atomic_output(transcript_path) as tmp:
+            data = transcribe(wav, tmp, language=lang, progress=stage("transcribing", 0.2, 0.5))
+            data = diarize(wav, data)
+            from .understand import punctuate
 
-        if punctuate.needs_restoring(data["words"]):
-            data["words"] = punctuate.restore(data["words"], progress=stage("restoring sentences", 0.5, 0.55))
-            from .understand.transcribe import build_sentences as _bs
+            if punctuate.needs_restoring(data["words"]):
+                data["words"] = punctuate.restore(data["words"], progress=stage("restoring sentences", 0.5, 0.55))
+                from .understand.transcribe import build_sentences as _bs
 
-            data["sentences"] = _bs(data["words"])
-        if src.caption_script == "latin" and data.get("language") == "hi":
-            from .understand.script import romanise_words
-            from .understand.transcribe import build_sentences
+                data["sentences"] = _bs(data["words"])
+            if src.caption_script == "latin" and data.get("language") == "hi":
+                from .understand.script import romanise_words
+                from .understand.transcribe import build_sentences
 
-            data["words"] = romanise_words(data["words"])
-            data["sentences"] = build_sentences(data["words"])
-        transcript_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                data["words"] = romanise_words(data["words"])
+                data["sentences"] = build_sentences(data["words"])
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     else:
-        data = json.loads(transcript_path.read_text(encoding="utf-8"))
         from .understand import punctuate
         from .understand.transcribe import build_sentences
 
@@ -189,7 +195,8 @@ def _process_video(ctx: JobContext, p: dict) -> None:
             _set(vid, status="analyzing", stage_message="restoring sentences")
             data["words"] = punctuate.restore(data["words"], progress=stage("restoring sentences", 0.5, 0.55))
         data["sentences"] = build_sentences(data["words"])     # re-split with the latest rules
-        transcript_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with atomic_output(transcript_path) as tmp:
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
     if len(data.get("words", [])) < 40:
         _set(vid, status="skipped", error="Gaming V0.1 requires speech; visual-only mining is not implemented" if gaming else "almost no speech found")
@@ -276,11 +283,11 @@ def render_one(clip: Clip, moment: Moment, video: Video, src: Source, spec, ctx:
         spec.length = "full"
     try:
         stats = render(video, src, m, spec, base, caption_edits=clip.caption_edits, progress=prog, burn=False)
+        words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
+        passed, results, fits = quality.run(base, stats, m, src, words)
     except Exception as exc:
-        clip.status, clip.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
+        clip.status, clip.error, clip.qc_passed = "failed", f"{type(exc).__name__}: {exc}"[:2000], False
         return save(clip)
-    words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
-    passed, results, fits = quality.run(base, stats, m, src, words)
     # The final (text burned in) file is made on approval; until then the dashboard previews base + live text.
     out.unlink(missing_ok=True)
     clip.file_path, clip.thumb_path = "", stats.get("thumb", "")
@@ -319,6 +326,7 @@ def render_moment(ctx: JobContext, p: dict) -> None:
     with session() as s:
         existing = s.exec(select(Clip).where(Clip.moment_id == moment.id)).all()
     done_variants = {c.variant for c in existing if c.status not in ("failed", "rendering")}
+    failures = []
     for k, spec in enumerate(specs):
         letter = letters[k]
         if letter in done_variants:
@@ -332,16 +340,30 @@ def render_moment(ctx: JobContext, p: dict) -> None:
         clip.meta = {**(moment.meta or {}), "title": moment.title}
         clip.status = "rendering"
         clip = save(clip)
-        render_one(clip, moment, video, src, spec, ctx, k / len(specs), (k + 1) / len(specs))
+        result = render_one(clip, moment, video, src, spec, ctx, k / len(specs), (k + 1) / len(specs))
+        if result.status == "failed":
+            failures.append(f"{letter}: {result.error}")
+    if failures and ctx.job.attempts < ctx.job.max_attempts:
+        raise RuntimeError("Rendering failed: " + " | ".join(failures))
     # Update the status only: rendering added cached plans and masters to the row's metadata, and saving
     # this (older) copy of the moment would throw them away.
     with session() as s:
         mm = s.get(Moment, moment.id)
         if mm is not None:
-            mm.status = "rendered"
+            mm.status = "failed" if failures else "rendered"
             s.add(mm)
             s.commit()
     _finish_video_if_done(video.id)
+    if failures:
+        raise RuntimeError("Rendering failed: " + " | ".join(failures))
+
+
+def _record_render_summary(video_id: int, clips: list[Clip]) -> Video:
+    failures = [clip for clip in clips if clip.status == "failed"]
+    passed = sum(1 for clip in clips if clip.status == "review")
+    status = "failed" if failures and len(failures) == len(clips) else "ready"
+    return _set(video_id, status=status, progress=1.0, error=failures[0].error[:500] if failures else "",
+                stage_message=f"{len(clips)} clips, {passed} passed checks, {len(failures)} failed renders")
 
 
 def _finish_video_if_done(video_id: int) -> None:
@@ -353,9 +375,12 @@ def _finish_video_if_done(video_id: int) -> None:
         if len(still) > 1:
             return
         clips = s.exec(select(Clip).where(Clip.video_id == video_id)).all()
-        video = s.get(Video, video_id)
     passed = sum(1 for c in clips if c.status == "review")
-    _set(video_id, status="ready", progress=1.0, stage_message=f"{len(clips)} clips, {passed} passed checks")
+    video = _record_render_summary(video_id, clips)
+    if video.status == "failed":
+        events.emit("worker_error", f"Rendering failed for “{video.title[:60]}”", video.error,
+                    level="error", video_id=video_id)
+        return
     with session() as s:
         src = s.get(Source, video.source_id)
     from .gaming import is_gaming
@@ -476,11 +501,12 @@ def rerender_clip(ctx: JobContext, p: dict) -> None:
                       layout=(clip.meta or {}).get("layout_override", "auto"))
     clip.status = "rendering"
     save(clip)
-    render_one(clip, moment, video, src, spec, ctx)
+    result = render_one(clip, moment, video, src, spec, ctx)
     # Once the video's last re-render finishes, mark it ready again (no notifications or auto-posting:
     # those already happened when it was first made).
     with session() as s:
         clips = s.exec(select(Clip).where(Clip.video_id == video.id)).all()
     if not any(c.status == "rendering" for c in clips):
-        passed = sum(1 for c in clips if c.status == "review")
-        _set(video.id, status="ready", progress=1.0, stage_message=f"{len(clips)} clips, {passed} passed checks")
+        _record_render_summary(video.id, clips)
+    if result.status == "failed":
+        raise RuntimeError(result.error)
