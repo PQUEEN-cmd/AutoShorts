@@ -68,6 +68,7 @@ export default function Settings() {
                 <Field label="Model name" hint="e.g. qwen3:8b in Ollama"><input className="input" value={s.llm_server_model || ""} onChange={str("llm_server_model")} /></Field>
               </div>
             )}
+            <Toggle checked={!!s.ffmpeg_fit_draft} onChange={(v) => set("ffmpeg_fit_draft", v)} label="Experimental FFmpeg assembly for straight fit-layout drafts" />
             <Toggle checked={!!s.visual_scan_enabled} onChange={(v) => set("visual_scan_enabled", v)} label="Adaptive gameplay vision (local screening, manual review)" />
             <Field label="Performance mode" hint="Eco/Balanced limit concurrent worker jobs and LLM requests; Gaming candidate and render limits also apply.">
               <select className="input" value={s.performance_mode || "balanced"} onChange={str("performance_mode")}>

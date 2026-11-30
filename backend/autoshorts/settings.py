@@ -46,6 +46,7 @@ DEFAULTS: dict[str, Any] = {
     "punch_zooms": True,
     "progress_bar": True,
     "color_grade": True,
+    "ffmpeg_fit_draft": False,            # opt-in until pixel parity and host throughput are measured
     "sfx": True,                          # only where something visual happens (see edit presets)
     "unload_idle_minutes": 3,             # drop cached models after this many idle minutes (0 = keep them)
     "faceless_music": True,               # faceless videos get a generated (royalty-free) bed by default

@@ -112,6 +112,7 @@ class Video(SQLModel, table=True):
     transcript_path: str = ""
     timeline_path: str = ""
     source_deleted: bool = False
+    render_mode: str = "batch"           # batch or manual (source previews before any render)
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)

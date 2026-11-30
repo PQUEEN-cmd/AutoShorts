@@ -76,14 +76,16 @@ export function useVideoTime(video: RefObject<HTMLVideoElement>) {
   return t;
 }
 
-export function OverlayPreview({ spec, words, edits, video, onDragCaption, clock }: {
+export function OverlayPreview({ spec, words, edits, video, onDragCaption, clock, sourcePlayback = false }: {
   spec: OverlaySpec; words: Word[]; edits: OverlayEdits; video: RefObject<HTMLVideoElement>;
   onDragCaption?: (y: number) => void;
   /** Virtual-cut clock: the hook, progress bar and end card follow the edited timeline, captions follow the footage. */
   clock?: RefObject<{ v: number; dur: number }>;
+  sourcePlayback?: boolean;
 }) {
-  const t = useVideoTime(video);
-  const tv = clock?.current ? clock.current.v : t;
+  const mediaTime = useVideoTime(video);
+  const tv = clock?.current ? clock.current.v : mediaTime;
+  const t = sourcePlayback ? tv : mediaTime;
   const box = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(0.3);
   // Measure before the first paint (the observer alone fires a frame late, and the player now resizes itself).

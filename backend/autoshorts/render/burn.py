@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import logs
+from .. import logs, settings
 from ..media import ffmpeg_bin, video_encoder_args
 from .captions import CaptionTrack
 from .edl import OutWord
@@ -70,40 +70,48 @@ def caption_y_at(s: dict, t: float) -> float:
 
 
 def burn(base: Path, spec: dict, words: list, overrides: dict | None, out: Path,
-         progress: Callable[[float, str], None] | None = None) -> Path:
+         progress: Callable[[float, str], None] | None = None, *, timing: dict | None = None) -> Path:
     caps, over, s = build(spec, words, overrides)
     fps = float(s.get("fps") or 30)
     n = int(round(float(s["duration"]) * fps))
+    encoder = video_encoder_args(settings.get("encoder") or "auto", settings.get("video_bitrate") or "10M")
+    if timing is not None:
+        timing["encoder"] = encoder[1]
     dec = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(base), "-an", "-f", "rawvideo",
                             "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
     enc = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
                             "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-", "-i", str(base), "-map", "0:v", "-map", "1:a",
-                            *video_encoder_args("auto", "10M"), "-pix_fmt", "yuv420p", "-r", f"{fps}", "-c:a", "copy",
+                            *encoder, "-pix_fmt", "yuv420p", "-r", f"{fps}", "-c:a", "copy",
                             "-movflags", "+faststart", "-shortest", str(out)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     size = W * H * 3
     i = 0
     try:
         while True:
             buf = dec.stdout.read(size)
-            if len(buf) < size:
+            if not buf:
                 break
+            if len(buf) != size:
+                raise RuntimeError("Incomplete frame while burning subtitles")
             frame = np.frombuffer(buf, np.uint8).reshape(H, W, 3).copy()
             t = i / fps
             y = caption_y_at(s, t)
             if not s.get("hide_captions"):
                 caps.draw(frame, t, y)
             over.draw(frame, t, y, layer="text")
-            enc.stdin.write(frame.tobytes())
+            enc.stdin.write(memoryview(frame).cast("B"))
             i += 1
             if progress and i % 30 == 0:
                 progress(i / max(1, n), f"adding text {i}/{n} frames")
     finally:
         dec.stdout.close()
-        dec.wait()
-        enc.stdin.close()
+        decode_rc = dec.wait()
+        try:
+            enc.stdin.close()
+        except BrokenPipeError:
+            pass
         err = enc.stderr.read().decode(errors="ignore") if enc.stderr else ""
         rc = enc.wait()
-    if rc != 0:
-        raise RuntimeError(f"burn failed: {err[-800:]}")
+    if rc != 0 or decode_rc != 0 or i == 0:
+        raise RuntimeError(f"burn failed after {i} frames (decoder {decode_rc}, encoder {rc}): {err[-800:]}")
     log.info("burned text onto %s (%d frames)", out.name, i)
     return out

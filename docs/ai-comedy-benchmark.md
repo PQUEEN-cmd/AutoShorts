@@ -61,3 +61,31 @@ $clip = "D:\Gaming\session.mp4"
 ข้อเสนอข้อ 2–3 ต้องตกลงรูปแบบข้อมูลและขอบเขตฟีเจอร์ก่อนพัฒนา ตัวชี้วัดระยะสั้นคือจำนวนคลิปที่เจ้าของช่องยอมใช้ต่อชั่วโมงทำงาน การประเมินรายได้ต้องอาศัยข้อมูลหลังเผยแพร่จริง
 
 [PR #1](https://github.com/PQUEEN-cmd/AutoShorts/pull/1) · [GitHub Actions ของ repository นี้](https://github.com/PQUEEN-cmd/AutoShorts/actions)
+
+## V0.1.1.1 — Rendering Optimization & Smart Preview
+
+เลือก **Manual review** ตอนนำเข้าวิดีโอ เปิด **Video → Moments found → Preview source** เพื่อเล่นช่วงจากต้นฉบับพร้อมซับและข้อความเปิด คลิปจะเข้าคิวเมื่อกด **Render this clip** เท่านั้น ส่วน **Batch** ส่งช่วงที่ผ่านการคัดเลือกเข้าเรนเดอร์ตามจำนวน variants ของโปรไฟล์เดิม โหมดเกมเก็บเสียงเกมและช่วงเงียบตามแผนตัด โหมด Podcast เล่นข้ามช่วงพักตาม EDL หากเบราว์เซอร์เปิด codec ต้นฉบับไม่ได้ ยังเลือกเรนเดอร์ได้
+
+รายงาน Studio แสดงเวลาจากเข้าคิววิเคราะห์ถึงมีแผน preview และเวลาถึง draft ที่ผ่าน QC แยกกัน ในตัวเล่น source มีเวลาอีกค่าหนึ่งตั้งแต่เปิด preview จน browser มีเฟรมของช่วงที่เลือกพร้อมเล่น เทียบแบบ Manual/Batch ด้วยไฟล์ ช่วง และสถานะ cache เดียวกัน จดเวลาแต่ละรอบแยกกัน
+
+FFmpeg fit draft เป็นตัวเลือกทดลองใน Settings ค่าเริ่มต้นปิด ทดสอบเส้นทางประกอบ draft จาก master สำหรับช็อตต่อเนื่องแบบ fit พื้นหลังเบลอและการเกรดสีมาจาก master เดิม เส้นทางอื่นยังรองรับ zoom, multi-cut, cards และ overlays ของ compositor การส่งออกทำจากแผนเดียวกันด้วย renderer ซับเดิม
+
+รัน A/B จาก PowerShell โดยใช้ฟุตเทจแนวนอนเดียวกันกับทั้งสองเส้นทาง
+
+```powershell
+$python = ".\backend\.venv\Scripts\python.exe"
+$clip = "D:\Gaming\session.mp4"
+& $python -m autoshorts.benchmark $clip --stage render --start 5 --seconds 8 --repeat 3 --encoder nvenc --output render-nvenc.json
+& $python -m autoshorts.benchmark $clip --stage render --start 5 --seconds 8 --repeat 3 --encoder x264 --output render-x264.json
+```
+
+รอบแรกสร้าง master ของแต่ละทางแยกกัน รอบถัดไปอ่าน cache สลับลำดับทางที่รัน รายงานรวมเวลา draft และ final burn และแยกเวลา EDL, master, วางแผน, ผสมเสียง, เตรียมกราฟิก, ประกอบภาพ, thumbnail และ burn สำหรับเส้นทางเดิมมีเวลารอ decoder ประกอบภาพต่อเฟรม และเขียนลง encoder ภายในขั้น assembly ค่า CPU เป็น CPU-seconds ของ process tree ที่สุ่มวัด ค่า RAM เป็นผลรวม RSS ที่สุ่มวัด และ VRAM ใช้หน่วย MiB ทั้งการ์ดเมื่ออ่าน NVIDIA telemetry ได้
+
+เกณฑ์ทดลองรวมเวลาอย่างน้อย 30% ใช้ค่ามัธยฐาน wall time ทั้งสองทาง โดยตรวจ encoder ที่ใช้งานจริง แผนตัด/คำซับ/คิวเอฟเฟกต์ จำนวนและเวลาแสดงเฟรม stream properties, SHA-256 ของเสียง PCM และค่าเฉลี่ย SSIM ของคลิปหลังฝังซับ (เกณฑ์ 0.99) การทดลอง gameplay แบบเก็บเสียงเดิมจะมีแผน SFX ว่าง การทดสอบแยกใน `test_fit_draft.py` ใช้สัญญาณเสียงที่เวลา 0.4 วินาทีและตรวจตำแหน่งในไฟล์ปลายทาง สำหรับการรับรองรุ่นให้ตรวจอักษรไทยและจังหวะมุกด้วยคนจากคลิปจริงทั้ง Gaming และ Podcast บน Windows RTX เป้าหมาย
+
+หากต้องการเทียบเวลาจนมี preview หลังเข้าคิว ใช้โปรไฟล์เดียวกันและ Whisper ที่ติดตั้งในเครื่อง สองคำสั่งนี้ใช้ฐานข้อมูลชั่วคราวแยกกัน เลือกช่วงที่ทราบว่ามีมุก ถ้าระบบเลือกศูนย์คลิป ค่าเวลาถึง preview จะเป็น null
+
+```powershell
+& $python -m autoshorts.studio_trial $clip --model-dir "D:\Models\whisper" --profile balanced --visual-scan --render-mode manual --seconds 60 --output manual-preview
+& $python -m autoshorts.studio_trial $clip --model-dir "D:\Models\whisper" --profile balanced --visual-scan --render-mode batch --seconds 60 --output batch-preview
+```

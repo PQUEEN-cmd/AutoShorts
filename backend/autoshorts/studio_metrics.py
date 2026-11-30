@@ -17,18 +17,20 @@ log = logs.get("studio.metrics")
 
 
 @contextmanager
-def stage(ctx, video_id, name, *, enabled=True, sample=False):
+def stage(ctx, video_id, name, *, enabled=True, sample=False, run_id=None):
     """Write one observation per attempt, without turning telemetry failures into job failures."""
     job = getattr(ctx, "job", None)
-    run_id = (job.id if job.kind == "process_video" else job.payload.get("studio_run_id")) if job else None
+    if run_id is None and job is not None:
+        run_id = job.id if job.kind == "process_video" else job.payload.get("studio_run_id")
     details = {}
-    if not enabled or not run_id:
+    if not enabled or job is None or not run_id:
         yield details
         return
     sampler = None
     if sample:
         try:
-            sampler = PeakUsage(bool(shutil.which("nvidia-smi")), interval=1)
+            sampler = PeakUsage(bool(shutil.which("nvidia-smi")), interval=0.25)
+            sampler.sample_rss()
             sampler.thread.start()
         except Exception:
             log.debug("resource sampling unavailable", exc_info=True)
@@ -44,6 +46,8 @@ def stage(ctx, video_id, name, *, enabled=True, sample=False):
             if sampler:
                 sampler.stop.set()
                 sampler.thread.join()
+                sampler.sample_rss()
+                details["sampled_tree_cpu_s"] = round(sampler.cpu_seconds, 3)
                 details["sampled_tree_rss_mib"] = round(sampler.rss / 2**20, 1) if sampler.rss else None
                 details["sampled_device_used_mib"] = sampler.vram or None
             wait = None
@@ -72,5 +76,7 @@ def report(video_id: int, s: Session) -> dict:
     first_s = (passed[0].ended_at - root.enqueued_at).total_seconds() if root and passed else None
     all_s = ((max(finished[i].ended_at for i in planned) - root.enqueued_at).total_seconds()
              if root and all_ready else None)
-    return {"run_id": latest, "first_review_s": first_s, "all_review_s": all_s,
+    preview = next((r for r in rows if r.stage == "preview_ready" and r.outcome == "done" and r.details.get("moments")), None)
+    preview_s = (preview.ended_at - root.enqueued_at).total_seconds() if root and preview else first_s
+    return {"run_id": latest, "first_preview_ready_s": preview_s, "first_review_s": first_s, "all_review_s": all_s,
             "stages": [r.model_dump(mode="json", exclude={"video_id", "run_id", "id"}) for r in rows]}

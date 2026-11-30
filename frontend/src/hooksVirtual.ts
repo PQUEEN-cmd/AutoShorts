@@ -35,7 +35,7 @@ function draftToSrc(p: { b0: number; b1: number }, segs: Seg[]): [number, number
   return [Math.max(g.s0, g.s0 + (p.b0 - g.o0)), g.s0 + (Math.min(p.b1, g.o1) - g.o0)];
 }
 
-function layout(pieces: { b0: number; b1: number; kind: string }[]): Piece[] {
+export function layout(pieces: { b0: number; b1: number; kind: string }[]): Piece[] {
   let v = 0;
   return pieces.filter((p) => p.b1 - p.b0 > 0.04).map((p) => { const q = { ...p, v0: v }; v += p.b1 - p.b0; return q; });
 }
@@ -53,29 +53,12 @@ function splitAt(pieces: Piece[], v: number): Piece[] {
   return layout(out);
 }
 
-export type VirtualPlayer = ReturnType<typeof useVirtualPlayer>;
-
-export function useVirtualPlayer(clip: Clip | undefined, video: RefObject<HTMLVideoElement>) {
-  // The draft only changes when the clip is re-rendered: key on that, not on every refetch of the clip object,
-  // so a server response that arrives mid-edit can't reset what you're doing.
-  const draftKey = `${clip?.id}:${clip?.render_stats?.render_seconds}:${clip?.duration_s}:${clip?.status}`;
-  const segs = useMemo(() => (clip ? draftSegments(clip) : []), [draftKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const identity = useMemo(() => layout(segs.map((g) => ({ b0: g.o0, b1: g.o1, kind: g.kind }))), [segs]);
-  const fromClip = useCallback((c: Clip | undefined) => {
-    const cut: [number, number][] = c?.meta?.cut || [];
-    if (!cut.length) return identity;
-    return layout(cut.flatMap(([a, b]) => srcToDraft(a, b, segs)));
-  }, [identity, segs]);
-
-  const [pieces, setPieces] = useState<Piece[]>(() => fromClip(clip));
-  const [loop, setLoop] = useState(true);
+/** Drive the same cut against a rendered draft or a local source file. */
+export function usePiecePlayback(video: RefObject<HTMLVideoElement>, pieces: Piece[], loop: boolean) {
   const clock = useRef<VirtualClock>({ v: 0, dur: 0, base: 0 });
   const idx = useRef(0);
-  const saveTimer = useRef<number>();
-  const edited = pieces.length !== identity.length || pieces.some((p, i) => Math.abs(p.b0 - identity[i].b0) > 0.02 || Math.abs(p.b1 - identity[i].b1) > 0.02);
-  const dur = pieces.reduce((n, p) => n + (p.b1 - p.b0), 0);
-
-  useEffect(() => { setPieces(fromClip(clip)); idx.current = 0; }, [draftKey, fromClip]); // eslint-disable-line react-hooks/exhaustive-deps
+  const dur = pieces.reduce((sum, p) => sum + (p.b1 - p.b0), 0);
+  useEffect(() => { idx.current = 0; }, [pieces]);
 
   // Play the pieces back to back: when the draft reaches the end of a piece, jump to the next one.
   useEffect(() => {
@@ -91,10 +74,13 @@ export function useVirtualPlayer(clip: Clip | undefined, video: RefObject<HTMLVi
           const j = pieces.findIndex((q) => b >= q.b0 && b < q.b1);
           if (j >= 0) { i = j; p = pieces[j]; }
         }
-        if (!el.paused && b >= p.b1 - 0.03) {
-          if (i + 1 < pieces.length) { i += 1; el.currentTime = pieces[i].b0; }
-          else if (loop) { i = 0; el.currentTime = pieces[0].b0; }
-          else { el.pause(); }
+        if (!el.seeking && (!el.paused || el.ended) && b >= p.b1 - 0.03) {
+          if (i + 1 < pieces.length || loop) {
+            const resume = el.ended;
+            i = (i + 1) % pieces.length;
+            el.currentTime = pieces[i].b0;
+            if (resume) void el.play().catch(() => {});
+          } else if (!el.paused) el.pause();
         }
         idx.current = i;
         const cur = pieces[i];
@@ -113,8 +99,33 @@ export function useVirtualPlayer(clip: Clip | undefined, video: RefObject<HTMLVi
     const i = Math.max(0, pieces.findIndex((p) => v >= p.v0 && v < p.v0 + (p.b1 - p.b0)));
     idx.current = i;
     el.currentTime = pieces[i].b0 + (v - pieces[i].v0);
-    clock.current = { ...clock.current, v };
+    clock.current = { v, dur, base: el.currentTime };
   }, [video, pieces, dur]);
+
+  return { clock, seek, dur };
+}
+
+export type VirtualPlayer = ReturnType<typeof useVirtualPlayer>;
+
+export function useVirtualPlayer(clip: Clip | undefined, video: RefObject<HTMLVideoElement>) {
+  // The draft only changes when the clip is re-rendered: key on that, not on every refetch of the clip object,
+  // so a server response that arrives mid-edit can't reset what you're doing.
+  const draftKey = `${clip?.id}:${clip?.render_stats?.render_seconds}:${clip?.duration_s}:${clip?.status}`;
+  const segs = useMemo(() => (clip ? draftSegments(clip) : []), [draftKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const identity = useMemo(() => layout(segs.map((g) => ({ b0: g.o0, b1: g.o1, kind: g.kind }))), [segs]);
+  const fromClip = useCallback((c: Clip | undefined) => {
+    const cut: [number, number][] = c?.meta?.cut || [];
+    if (!cut.length) return identity;
+    return layout(cut.flatMap(([a, b]) => srcToDraft(a, b, segs)));
+  }, [identity, segs]);
+
+  const [pieces, setPieces] = useState<Piece[]>(() => fromClip(clip));
+  const [loop, setLoop] = useState(true);
+  const { clock, seek, dur } = usePiecePlayback(video, pieces, loop);
+  const saveTimer = useRef<number>();
+  const edited = pieces.length !== identity.length || pieces.some((p, i) => Math.abs(p.b0 - identity[i].b0) > 0.02 || Math.abs(p.b1 - identity[i].b1) > 0.02);
+
+  useEffect(() => { setPieces(fromClip(clip)); }, [draftKey, fromClip]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Persist (debounced) as source ranges; nothing renders until approve.
   const commit = useCallback((next: Piece[]) => {

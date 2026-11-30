@@ -4,6 +4,7 @@ import { Laugh, Play, Scissors, Search } from "lucide-react";
 import { api, fmt, type Clip, type Video } from "../api";
 import { useApi } from "../hooks";
 import { Card, Empty, Field, Modal, Page, RightsBadge, Score, StatusPill, useToast } from "../components/ui";
+import { SourcePreview } from "../components/SourcePreview";
 import { StudioReport } from "../components/StudioReport";
 import { EpisodeTimeline } from "../components/charts";
 
@@ -12,12 +13,27 @@ type Transcript = { duration: number; sentences: { i: number; s: number; e: numb
 export default function VideoDetail() {
   const { id } = useParams();
   const toast = useToast();
-  const { data: v } = useApi<Video & { moments: any[] }>(`/videos/${id}`, 5000);
+  const { data: v, reload: reloadVideo } = useApi<Video & { moments: any[] }>(`/videos/${id}`, 5000);
   const { data: clips } = useApi<Clip[]>(`/clips?status=&video_id=${id}`, 6000);
   const [q, setQ] = useState("");
   const { data: tr } = useApi<Transcript>(v?.status === "ready" || v?.status === "rendering" ? `/videos/${id}/transcript?q=${encodeURIComponent(q)}` : null);
   const [sel, setSel] = useState<number[]>([]);
   const [remine, setRemine] = useState(false);
+  const [previewId, setPreviewId] = useState<number | null>(null);
+  const [selecting, setSelecting] = useState<number | null>(null);
+
+  async function selectMoment(mid: number) {
+    setSelecting(mid);
+    try {
+      await api.post(`/moments/${mid}/render`);
+      await reloadVideo();
+      toast("ok", "Selected clip queued for review");
+    } catch (e) {
+      toast("err", (e as Error).message);
+    } finally {
+      setSelecting(null);
+    }
+  }
   const [lang, setLang] = useState("");
   const [script, setScript] = useState("");
 
@@ -49,7 +65,7 @@ export default function VideoDetail() {
         {["ready", "failed", "canceled"].includes(v.status) && <button className="btn-outline" onClick={() => setRemine(true)}>Find clips again</button>}
         <button className="btn-ghost" onClick={() => { if (confirm("Delete this video and its unpublished clips?")) api.del(`/videos/${id}`).then(() => history.back()); }}>Delete</button>
       </>}>
-      {v.gaming && <StudioReport key={v.id} videoId={v.id} />}
+      {(v.gaming || v.render_mode === "manual") && <StudioReport key={v.id} videoId={v.id} />}
       <Modal open={remine} onClose={() => setRemine(false)} title="Find clips again">
         <div className="space-y-4 text-sm">
           <p className="text-dim">Re-runs clip finding and editing with the latest engine. Unposted clips from this video are replaced; the download is kept.</p>
@@ -94,6 +110,19 @@ export default function VideoDetail() {
                         <div>ความตลก · รอรีวิว</div>
                       </div> : <Score value={m.final_score} />}
                     </div>
+                    {v.render_mode === "manual" && m.meta?.preview_spec && v.status !== "canceled" && <>
+                      <div className="mt-2 flex items-center gap-2">
+                        <button className="btn-outline" onClick={() => setPreviewId(previewId === m.id ? null : m.id)}>
+                          {previewId === m.id ? "Close preview" : "Preview source"}
+                        </button>
+                        {m.status === "rendered" ? clips?.filter(c => c.moment_id === m.id).map(c =>
+                          <Link key={c.id} className="underline" to={`/clips/${c.id}`}>Review clip {c.variant}</Link>) :
+                          <button className="btn-primary" disabled={selecting !== null || m.render_pending || v.status === "canceled"} onClick={() => selectMoment(m.id)}>
+                            {m.render_pending ? "Queued" : ["failed", "queued"].includes(m.status) ? "Retry render" : "Render this clip"}
+                          </button>}
+                      </div>
+                      {previewId === m.id && <SourcePreview key={m.id} momentId={m.id} />}
+                    </>}
                   </li>
                 ))}
               </ul>

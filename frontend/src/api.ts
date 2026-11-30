@@ -100,6 +100,7 @@ export type Source = {
 
 export type Video = {
   gaming?: boolean;
+  render_mode?: "manual" | "batch";
   id: number; source_id: number; title: string; channel: string; url: string; thumbnail: string; external_id: string;
   published_at: string | null; duration_s: number; view_count: number; viral_score: number; velocity: number;
   status: string; progress: number; stage_message: string; error: string; source_name: string; rights: Rights;

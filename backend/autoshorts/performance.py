@@ -69,18 +69,30 @@ class PeakUsage:
         self.interval = interval
         self.process = psutil.Process()
         self.rss = 0
+        self.cpu_seconds = 0.0
+        self._cpu_previous = {}
+        self._started_at = time.time()
         self.vram: dict[int, int] = {}
         self.monitor_gpu = bool(gpus)
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.sample, daemon=True)
 
     def sample_rss(self):
-        total = self.process.memory_info().rss
-        for child in self.process.children(recursive=True):
+        total = 0
+        current = {}
+        for proc in [self.process, *self.process.children(recursive=True)]:
             try:
-                total += child.memory_info().rss
+                with proc.oneshot():
+                    total += proc.memory_info().rss
+                    times = proc.cpu_times()
+                    key = (proc.pid, proc.create_time())
+                used = times.user + times.system
+                previous = self._cpu_previous.get(key, 0.0 if key[1] >= self._started_at else used)
+                self.cpu_seconds += max(0.0, used - previous)
+                current[key] = used
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
+        self._cpu_previous = current
         self.rss = max(self.rss, total)
 
     def sample(self):
@@ -112,6 +124,6 @@ class PeakUsage:
 
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             peak_bytes = peak if sys.platform == "darwin" else peak * 1024
-        return {"wall_s": seconds, "sampled_peak_tree_rss_mib": round(self.rss / 2**20, 1),
+        return {"wall_s": seconds, "sampled_tree_cpu_s": round(self.cpu_seconds, 3), "sampled_peak_tree_rss_mib": round(self.rss / 2**20, 1),
                 "process_lifetime_peak_rss_mib": round(peak_bytes / 2**20, 1),
                 "peak_device_used_mib": self.vram or None, **result}

@@ -13,7 +13,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 
-def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str, *, selection_only: bool = False, visual_scan: bool = False):
+def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str, *, selection_only: bool = False,
+                visual_scan: bool = False, render_mode: str = "batch"):
     # A fresh spawned process and database isolate caches, profiles, queues and owner reviews.
     with tempfile.TemporaryDirectory(prefix="studio-", dir=folder) as home:
         os.environ.update(AUTOSHORTS_HOME=home, HF_HUB_OFFLINE="1")
@@ -40,11 +41,12 @@ def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str
                              "llm_backend": "server", "llm_server_url": "http://127.0.0.1:11434/v1",
                              "auto_schedule_on_approve": False, "visual_scan_enabled": visual_scan})
             result["visual_scan_enabled"] = visual_scan
+            result["render_mode"] = render_mode
             result["llm_available_at_start"] = llm.available()
             src = save(Source(name="Gaming profile trial", kind="direct_url", url=str(source), niche="gaming",
                               rights_type="own", language="th", watch=False, auto_ingest=False, auto_publish=False))
             vid = save(Video(source_id=src.id, external_id="profile-trial", url=str(source),
-                             title=source.stem, status="queued"))
+                             title=source.stem, status="queued", render_mode=render_mode))
             start = time.perf_counter()
             queue.enqueue("process_video", {"video_id": vid.id})
             while job := queue.claim("heavy"):
@@ -94,6 +96,8 @@ def main():
     parser.add_argument("--start", type=float, default=0)
     parser.add_argument("--seconds", type=float, default=600)
     parser.add_argument("--visual-scan", action="store_true", help="enable experimental visual proposals")
+    parser.add_argument("--render-mode", choices=["batch", "manual"], default="batch",
+                        help="measure time to the first reviewable draft or source preview")
     parser.add_argument("--context", default="", help="e.g. OBS recording, game open, or idle")
     args = parser.parse_args()
     from .media import ffmpeg, probe
@@ -119,12 +123,12 @@ def main():
                     "owner_checks": [{"scene": scene, "sample_time_s": None, "expected_thai": "",
                                       "eco_error": None, "balanced_error": None, "timing_notes": ""}
                                      for scene in ("normal speech", "overlapping voices", "loud game audio")],
-                    "requested_start_s": args.start, "requested_duration_s": args.seconds,
+                    "render_mode": args.render_mode, "requested_start_s": args.start, "requested_duration_s": args.seconds,
                     "tested_media": asdict(probe(sample)), "profiles": modes}
         (folder / "comparison.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         for mode in modes:
             process = mp.get_context("spawn").Process(target=run_profile, args=(sample, model, mode, folder, args.context),
-                                                           kwargs={"visual_scan": args.visual_scan})
+                                                           kwargs={"visual_scan": args.visual_scan, "render_mode": args.render_mode})
             process.start()
             process.join()
             if process.exitcode:
@@ -146,6 +150,7 @@ def main():
             "sampled_peak_tree_rss_mib": max((r["details"]["sampled_tree_rss_mib"] for r in stages
                                               if r["details"].get("sampled_tree_rss_mib") is not None), default=None),
             "asr_execution": data.get("inference"), "first_review_s": perf.get("first_review_s"),
+            "first_preview_ready_s": perf.get("first_preview_ready_s"),
             "all_review_s": perf.get("all_review_s"), "variants": len(data.get("variants", [])),
             "encoders": sorted({v["details"]["encoder"] for v in variants if v["details"].get("encoder")}),
             "sampled_peak_device_used_mib": {

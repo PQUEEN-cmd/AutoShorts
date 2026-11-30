@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 
@@ -132,7 +134,14 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     from .gaming import is_gaming
 
     gaming = is_gaming(src)
-    with measure_stage(ctx, vid, "start", enabled=gaming) as metrics:
+    manual = video.render_mode == "manual"
+    run_id = getattr(ctx, "id", None)
+    if manual and run_id is not None:
+        with session() as s:
+            prior = s.exec(select(Moment).where(Moment.video_id == vid)).all()
+        if any((m.meta or {}).get("studio_run_id") == run_id and m.meta.get("preview_spec") for m in prior):
+            return  # The preview transaction committed before this job was retried.
+    with measure_stage(ctx, vid, "start", enabled=gaming or manual) as metrics:
         if gaming:
             metrics["profile"] = settings.get("performance_mode")
 
@@ -157,7 +166,7 @@ def _process_video(ctx: JobContext, p: dict) -> None:
                      description=video.description, channel=video.channel, view_count=video.view_count)
 
     def timed(name, *, sample=False):
-        return measure_stage(ctx, vid, name, enabled=gaming, sample=sample)
+        return measure_stage(ctx, vid, name, enabled=gaming or manual, sample=sample)
 
     # 2. Transcribe (on-device Whisper)
     from .media import silent_pcm
@@ -287,6 +296,13 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         except Exception as exc:
             log.warning("forced alignment skipped: %s", exc)
 
+    if manual:
+        with timed("preview_ready") as metrics:
+            _prepare_previews(vid, moments, run_id)
+            metrics["moments"] = [m.id for m in moments]
+        ctx.progress(1.0, "Source previews ready", force=True)
+        return
+
     # 6. Render variants (one heavy job per moment, best first)
     _set(vid, status="rendering", progress=0,
          stage_message=f"{len(moments)} moments found · waiting for the renderer")
@@ -298,6 +314,28 @@ def _process_video(ctx: JobContext, p: dict) -> None:
                 payload["studio_run_id"] = ctx.job.id
             enqueue("render_moment", payload, priority=-rank, dedupe_key=f"render:{m.id}")
     ctx.progress(1.0, f"{len(moments)} moments queued for rendering", force=True)
+
+
+def _prepare_previews(video_id: int, moments: list[Moment], run_id: int | None) -> None:
+    from .variants import plan_variants
+
+    # Freeze only the primary variant. Previewing needs neither the edit LLM nor
+    # a master. A retry must not turn an already selected moment back into a draft.
+    plans = {m.id: asdict(plan_variants(m, n=1)[0]) for m in moments}
+    with session() as s:
+        for mid, spec in plans.items():
+            m = s.get(Moment, mid)
+            if m is None or "preview_spec" in (m.meta or {}):
+                continue
+            m.status = "preview"
+            m.meta = {**(m.meta or {}), "preview_spec": spec, "studio_run_id": run_id}
+            s.add(m)
+        v = s.get(Video, video_id)
+        v.status, v.progress, v.error = "ready", 1.0, ""
+        v.stage_message = f"{len(moments)} source previews ready"
+        v.updated_at = utcnow()
+        s.add(v)
+        s.commit()
 
 
 def _maybe_progress(video_id: int, frac: float, msg: str) -> None:
@@ -345,7 +383,9 @@ def render_one(clip: Clip, moment: Moment, video: Video, src: Source, spec, ctx:
     try:
         stats = render(video, src, m, spec, base, caption_edits=clip.caption_edits, progress=prog, burn=False)
         words = json.loads(Path(video.transcript_path).read_text(encoding="utf-8"))["words"]
+        qc_start = time.perf_counter()
         passed, results, fits = quality.run(base, stats, m, src, words, source_path=video.file_path)
+        stats["qc_s"] = round(time.perf_counter() - qc_start, 4)
     except Exception as exc:
         clip.status, clip.error, clip.qc_passed = "failed", f"{type(exc).__name__}: {exc}"[:2000], False
         return save(clip)
@@ -381,8 +421,16 @@ def render_moment(ctx: JobContext, p: dict) -> None:
     from .gaming import is_gaming
     from .performance import profile
 
-    cap = profile(settings.get("performance_mode")).variants
-    specs = plan_variants(moment, n=max(1, min(int(settings.get("variants_per_moment") or 3), cap))) if is_gaming(src) else plan_variants(moment)
+    stored = (moment.meta or {}).get("preview_spec")
+    if stored:
+        from .render.compositor import RenderSpec
+
+        specs = [RenderSpec(**stored)]
+    elif is_gaming(src):
+        cap = profile(settings.get("performance_mode")).variants
+        specs = plan_variants(moment, n=max(1, min(int(settings.get("variants_per_moment") or 3), cap)))
+    else:
+        specs = plan_variants(moment)
     letters = "ABCDEFGH"
     with session() as s:
         existing = s.exec(select(Clip).where(Clip.moment_id == moment.id)).all()
@@ -400,14 +448,16 @@ def render_moment(ctx: JobContext, p: dict) -> None:
         clip.edit_preset = spec.preset
         clip.start_s, clip.end_s = moment.start_s, moment.end_s
         clip.meta = {**(moment.meta or {}), "title": moment.title}
+        if p.get("studio_run_id"):
+            clip.meta["studio_run_id"] = p["studio_run_id"]
         clip.status = "rendering"
         clip = save(clip)
-        with measure_stage(ctx, video.id, "variant", enabled=is_gaming(src), sample=True) as metrics:
+        with measure_stage(ctx, video.id, "variant", enabled=is_gaming(src) or bool(stored), sample=True) as metrics:
             metrics.update(variant=letter, clip_id=clip.id, moment_id=moment.id)
             result = render_one(clip, moment, video, src, spec, ctx, k / len(specs), (k + 1) / len(specs))
             metrics["status"] = result.status
             if result.status != "failed":
-                metrics.update({k: result.render_stats.get(k) for k in ("master_s", "master_cached", "render_seconds", "encoder")})
+                metrics.update({k: result.render_stats.get(k) for k in ("master_s", "master_cached", "render_seconds", "encoder", "assembly_path", "assembly_warning", "stage_seconds", "qc_s")})
             if result.status == "review":
                 reviewable.add(letter)
         if result.status == "failed":
@@ -422,7 +472,7 @@ def render_moment(ctx: JobContext, p: dict) -> None:
             mm.status = "failed" if failures else "rendered"
             s.add(mm)
             s.commit()
-    with measure_stage(ctx, video.id, "moment_done", enabled=is_gaming(src)) as metrics:
+    with measure_stage(ctx, video.id, "moment_done", enabled=is_gaming(src) or bool(stored)) as metrics:
         metrics.update(moment_id=moment.id, all_reviewable=all(v in reviewable for v in letters[:len(specs)]))
     _finish_video_if_done(video.id)
     if failures:
@@ -456,7 +506,7 @@ def _finish_video_if_done(video_id: int) -> None:
         src = s.get(Source, video.source_id)
     from .gaming import is_gaming
 
-    if src and src.auto_publish and not is_gaming(src) and not settings.get("automation_paused"):
+    if src and src.auto_publish and video.render_mode != "manual" and not is_gaming(src) and not settings.get("automation_paused"):
         _auto_publish(src, clips)
     events.emit("clips_ready", f"{passed} clips ready for review",
                 f"“{video.title[:70]}”: {len(clips)} generated, {passed} passed quality checks",
@@ -527,31 +577,34 @@ def burn_clip(ctx: JobContext, p: dict) -> None:
     base = Path(meta["base_path"])
     out = _clip_path(clip)
     tmp = out.with_name(out.stem + "_tmp.mp4")
-    ranges = cut_ranges(clip)
-    if ranges:
-        # Sections were moved, trimmed or cut in the editor: assemble the final cut once, now, from the
-        # clip's cached master (no new analysis, no LLM), with the text burned in.
-        from .render.compositor import RenderSpec, render
+    rendered_hash = overlay_hash(clip)
+    with measure_stage(ctx, clip.video_id, "export", run_id=meta.get("studio_run_id"), sample=True) as metrics:
+        ranges = cut_ranges(clip)
+        if ranges:
+            # Sections were moved, trimmed or cut in the editor: assemble the final cut once, now, from the
+            # clip's cached master (no new analysis, no LLM), with the text burned in.
+            from .render.compositor import RenderSpec, render
 
-        with session() as s:
-            moment = s.get(Moment, clip.moment_id)
-            video = s.get(Video, clip.video_id)
-            src = s.get(Source, clip.source_id)
-        spec = RenderSpec(hook_text=clip.hook_text, hook_style=clip.hook_style, caption_style=clip.caption_style,
-                          preset=clip.edit_preset or "clean", layout=meta.get("layout_override", "auto"))
-        render(video, src, moment, spec, tmp, burn=True, overrides=meta.get("overlay"), quality="final",
-               ranges=ranges, progress=lambda f, m="": ctx.progress(f, m))
-        tmp.with_suffix(".jpg").unlink(missing_ok=True)
-        tmp.with_suffix(".clean.jpg").unlink(missing_ok=True)
-    else:
-        burn(base, clip.render_stats["overlay"], clip.render_stats.get("words", []), meta.get("overlay"), tmp,
-             progress=lambda f, m: ctx.progress(f, m))
-    tmp.replace(out)
+            with session() as s:
+                moment = s.get(Moment, clip.moment_id)
+                video = s.get(Video, clip.video_id)
+                src = s.get(Source, clip.source_id)
+            spec = RenderSpec(hook_text=clip.hook_text, hook_style=clip.hook_style, caption_style=clip.caption_style,
+                              preset=clip.edit_preset or "clean", layout=meta.get("layout_override", "auto"))
+            stats = render(video, src, moment, spec, tmp, burn=True, overrides=meta.get("overlay"), quality="final",
+                   ranges=ranges, progress=lambda f, m="": ctx.progress(f, m))
+            metrics.update(encoder=stats["encoder"], stage_seconds=stats["stage_seconds"])
+            tmp.with_suffix(".jpg").unlink(missing_ok=True)
+            tmp.with_suffix(".clean.jpg").unlink(missing_ok=True)
+        else:
+            burn(base, clip.render_stats["overlay"], clip.render_stats.get("words", []), meta.get("overlay"), tmp,
+                 progress=lambda f, m: ctx.progress(f, m), timing=metrics)
+        tmp.replace(out)
     with session() as s:
         fresh = s.get(Clip, clip.id)
         fresh.file_path = str(out)
         mm = dict(fresh.meta or {})
-        mm["burned_hash"] = overlay_hash(fresh)
+        mm["burned_hash"] = rendered_hash
         fresh.meta = mm
         s.add(fresh)
         s.commit()

@@ -36,6 +36,10 @@ def benchmark(args, work: Path) -> dict:
               "ffmpeg": run([ffmpeg_bin(), "-version"]).stdout.splitlines()[0],
               "media": source.name, "source_bytes": source.stat().st_size, "source": asdict(info),
               "start_s": args.start, "duration_s": duration, "runs": []}
+    if args.stage == "render":
+        from .render_trial import compare_render
+
+        return {**report, **compare_render(source, info, args.start, duration, args.repeat, args.encoder, work, gpus)}
     if args.stage == "master":
         from .models import Moment, Video
         from .render.compositor import build_master
@@ -93,7 +97,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"AI Comedy Studio {AI_COMEDY_VERSION}")
     parser.add_argument("media", type=Path)
-    parser.add_argument("--stage", choices=("master", "audio", "whisper"), default="master")
+    parser.add_argument("--stage", choices=("master", "audio", "whisper", "render"), default="master")
     parser.add_argument("--start", type=float, default=0, help="start time in seconds")
     parser.add_argument("--seconds", type=float, default=10, help="source seconds per run")
     parser.add_argument("--repeat", type=int, default=3)
