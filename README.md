@@ -27,9 +27,9 @@ No subscriptions. No per-minute credits. No uploads to anyone's cloud.
 
 ---
 
-## AI Comedy Studio V0.1.0.2
+## AI Comedy Studio V0.1.0.3
 
-The development branch supports local Thai gaming edits. See the [benchmark commands, measured results and remaining validation](docs/ai-comedy-benchmark.md) for Windows and the 8 GB GPU profile.
+The development branch supports local Thai gaming edits. See the [Windows profile trial and owner review guide](docs/studio-v0103.md) for production timings, Eco/Balanced comparisons and Thai style feedback. See the [benchmark commands, measured results and remaining validation](docs/ai-comedy-benchmark.md) for Windows and the 8 GB GPU profile.
 
 ## What it does
 

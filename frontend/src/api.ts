@@ -56,7 +56,10 @@ export type QC = { name: string; passed: boolean; detail: string; blocking: bool
 
 export type Hook = { text: string; style: string };
 
+export type StyleVerdict = "use" | "recut" | "not_funny";
+
 export type Clip = {
+  gaming?: boolean; style_verdict?: StyleVerdict | null;
   id: number; moment_id: number; video_id: number; source_id: number; variant: string;
   hook_text: string; hook_style: string; caption_style: string; edit_preset: string; length_bucket: string; opening: string;
   layout: string; music: string; duration_s: number; status: string; error: string;
@@ -96,6 +99,7 @@ export type Source = {
 };
 
 export type Video = {
+  gaming?: boolean;
   id: number; source_id: number; title: string; channel: string; url: string; thumbnail: string; external_id: string;
   published_at: string | null; duration_s: number; view_count: number; viral_score: number; velocity: number;
   status: string; progress: number; stage_message: string; error: string; source_name: string; rights: Rights;

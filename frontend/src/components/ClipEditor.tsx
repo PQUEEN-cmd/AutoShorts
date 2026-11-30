@@ -1,3 +1,4 @@
+import { StyleRating } from "./StyleRating";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Check, CheckCircle2, ChevronDown, ChevronUp, Loader2, RefreshCw, Scissors, X, XCircle } from "lucide-react";
@@ -120,6 +121,7 @@ export function ClipEditor({ clip, accounts, onChanged, onApprove, onReject, liv
         <div className="mt-1 text-xs text-dim">
           from <Link className="hover:underline" to={`/videos/${clip.video_id}`}>{clip.video_title}</Link> · {clip.source_name}
         </div>
+        {clip.gaming && <StyleRating key={clip.id} clip={clip} />}
         {clip.siblings && clip.siblings.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-1.5">
             {clip.siblings.map((s) => (

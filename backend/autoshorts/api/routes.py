@@ -8,15 +8,17 @@ import secrets
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, col, select
 
 from .. import config, rights, settings
 from ..db import get_session, save
+from ..gaming import is_gaming
 from ..jobs.queue import cancel as cancel_job
 from ..jobs.queue import enqueue
 from ..media import probe
@@ -33,6 +35,7 @@ from ..models import (
     Moment,
     Post,
     Source,
+    StyleReview,
     Video,
     utcnow,
 )
@@ -422,6 +425,7 @@ def get_video(vid: int, s: Session = Depends(get_session)):
     if not v:
         raise HTTPException(404)
     d = _video_out(v, s, detail=True)
+    d["gaming"] = is_gaming(s.get(Source, v.source_id))
     d["moments"] = [dump(m) for m in s.exec(select(Moment).where(Moment.video_id == vid)
                                             .order_by(col(Moment.final_score).desc())).all()]
     return d
@@ -584,7 +588,7 @@ def custom_moment(video_id: int = Body(...), start: float = Body(...), end: floa
 
 # ---------------------------------------------------------------- clips (review queue)
 
-def _clip_out(c: Clip, s: Session) -> dict:
+def _clip_out(c: Clip, s: Session, verdicts: dict | None = None) -> dict:
     d = dump(c)
     d["url"] = media_url(c.file_path)
     base = (c.meta or {}).get("base_path")
@@ -601,6 +605,10 @@ def _clip_out(c: Clip, s: Session) -> dict:
     v = s.get(Video, c.video_id)
     m = s.get(Moment, c.moment_id)
     d["rights"] = rights.badge(src)
+    d["gaming"] = is_gaming(src)
+    if d["gaming"]:
+        d["style_verdict"] = (verdicts.get(c.id) if verdicts is not None else
+                              s.exec(select(StyleReview.verdict).where(StyleReview.clip_id == c.id)).first())
     d["source_name"] = src.name if src else ""
     d["video_title"] = v.title if v else ""
     d["faceless"] = bool(m and (m.meta or {}).get("faceless"))
@@ -616,6 +624,55 @@ def _clip_out(c: Clip, s: Session) -> dict:
     return d
 
 
+class StyleVerdict(BaseModel):
+    verdict: Literal["use", "recut", "not_funny"]
+    active_seconds: float = Field(ge=0, allow_inf_nan=False)
+
+
+def _review_edits(meta: dict) -> dict:
+    trim = meta.get("trim") or {}
+    return {"start_delta_s": trim.get("start", 0), "end_delta_s": trim.get("end", 0),
+            "cut_ranges": meta.get("cut") or []}
+
+
+@router.put("/clips/{cid}/style-review")
+def style_review(cid: int, body: StyleVerdict, s: Session = Depends(get_session)):
+    clip = s.get(Clip, cid)
+    if clip is None:
+        raise HTTPException(404)
+    if not is_gaming(s.get(Source, clip.source_id)):
+        raise HTTPException(422, "Style reviews apply to gaming clips")
+    moment = s.get(Moment, clip.moment_id)
+    values = dict(verdict=body.verdict, active_seconds=body.active_seconds,
+                  reviewed_at=utcnow(), edits=_review_edits(clip.meta or {}))
+    stmt = insert(StyleReview).values(clip_id=cid, video_id=clip.video_id, variant=clip.variant,
+                                     original_start_s=moment.start_s if moment else clip.start_s,
+                                     original_end_s=moment.end_s if moment else clip.end_s, **values)
+    s.execute(stmt.on_conflict_do_update(index_elements=["clip_id"], set_=values))
+    s.commit()
+    return {"verdict": body.verdict}
+
+
+@router.get("/videos/{vid}/studio")
+def video_studio(vid: int, s: Session = Depends(get_session)):
+    from ..studio_metrics import report
+
+    if s.get(Video, vid) is None:
+        raise HTTPException(404)
+    reviews = s.exec(select(StyleReview).where(StyleReview.video_id == vid).order_by(StyleReview.id)).all()
+    top = s.exec(select(Moment).where(Moment.video_id == vid)
+                 .order_by(col(Moment.final_score).desc(), Moment.id).limit(5)).all()
+    top_ids = [m.id for m in top]
+    clips = s.exec(select(Clip).where(Clip.video_id == vid)).all()
+    use_ids = {r.clip_id for r in reviews if r.verdict == "use"}
+    usable = {c.moment_id for c in clips if c.id in use_ids}
+    total_review_s = sum(r.active_seconds for r in reviews)
+    n_use = sum(r.verdict == "use" for r in reviews)
+    return {"performance": report(vid, s), "reviews": [dump(r) for r in reviews],
+            "top_count": len(top_ids), "top_use": len(usable.intersection(top_ids)),
+            "review_s_per_use": total_review_s / n_use if n_use else None}
+
+
 @router.get("/clips")
 def list_clips(status: str | None = "review", video_id: int | None = None, limit: int = 200,
                s: Session = Depends(get_session)):
@@ -625,7 +682,10 @@ def list_clips(status: str | None = "review", video_id: int | None = None, limit
     if video_id:
         q = q.where(Clip.video_id == video_id)
     q = q.order_by(col(Clip.predicted_score).desc(), col(Clip.id).desc()).limit(limit)
-    return [_clip_out(c, s) for c in s.exec(q).all()]
+    clips = s.exec(q).all()
+    ids = [c.id for c in clips]
+    verdicts = dict(s.exec(select(StyleReview.clip_id, StyleReview.verdict).where(col(StyleReview.clip_id).in_(ids))).all())
+    return [_clip_out(c, s, verdicts) for c in clips]
 
 
 @router.get("/clips/{cid}")
@@ -708,6 +768,11 @@ def edit_clip(cid: int, body: ClipEdit, s: Session = Depends(get_session)):
         meta["instagram_caption"] = body.instagram_caption
     meta["overlay"] = ov
     c.meta = meta
+    if body.trim_start is not None or body.trim_end is not None or body.cut is not None:
+        review = s.exec(select(StyleReview).where(StyleReview.clip_id == cid)).first()
+        if review:
+            review.edits = _review_edits(meta)
+            s.add(review)
     save(c, s)
     if needs_render and body.rerender:
         c.status = "rendering"

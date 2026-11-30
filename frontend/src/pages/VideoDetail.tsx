@@ -4,6 +4,7 @@ import { Laugh, Play, Scissors, Search } from "lucide-react";
 import { api, fmt, type Clip, type Video } from "../api";
 import { useApi } from "../hooks";
 import { Card, Empty, Field, Modal, Page, RightsBadge, Score, StatusPill, useToast } from "../components/ui";
+import { StudioReport } from "../components/StudioReport";
 import { EpisodeTimeline } from "../components/charts";
 
 type Transcript = { duration: number; sentences: { i: number; s: number; e: number; text: string; energy: number; laughs: number; speaker?: string }[]; energy: number[]; hop: number; laughs: number[] };
@@ -48,6 +49,7 @@ export default function VideoDetail() {
         {["ready", "failed", "canceled"].includes(v.status) && <button className="btn-outline" onClick={() => setRemine(true)}>Find clips again</button>}
         <button className="btn-ghost" onClick={() => { if (confirm("Delete this video and its unpublished clips?")) api.del(`/videos/${id}`).then(() => history.back()); }}>Delete</button>
       </>}>
+      {v.gaming && <StudioReport key={v.id} videoId={v.id} />}
       <Modal open={remine} onClose={() => setRemine(false)} title="Find clips again">
         <div className="space-y-4 text-sm">
           <p className="text-dim">Re-runs clip finding and editing with the latest engine. Unposted clips from this video are replaced; the download is kept.</p>

@@ -205,7 +205,7 @@ def _master_key(moment: Moment, layout: str, a: float, b: float) -> str:
 
 
 def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, float],
-                  progress: Callable[[float, str], None]) -> Master:
+                  progress: Callable[[float, str], None], timing: dict | None = None) -> Master:
     """Reuse a cached master covering `need` (source seconds) or build one."""
     from ..db import session
 
@@ -213,6 +213,8 @@ def ensure_master(video: Video, moment: Moment, layout: str, need: tuple[float, 
         # (a few frames of tolerance: cut ranges round to the millisecond and can sit just outside)
         if key.startswith(f"{layout}:") and key.endswith(":v2") and m["span0"] <= need[0] + 0.15 and m["span1"] >= need[1] - 0.15 \
                 and Path(m["path"]).exists() and Path(m["audio"]).exists():
+            if timing is not None:
+                timing["master_cached"] = True
             return Master(**m)
     dur = probe(video.file_path).duration or (need[1] + MARGIN)
     a, b = max(0.0, need[0] - MARGIN), min(dur, need[1] + MARGIN)
@@ -398,7 +400,10 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     duration = edl.duration
     timed = [s for s in edl.segments if s.kind != "still"] or edl.segments
     need = (min(s.src_start for s in timed), max(s.src_end for s in timed))
-    master = ensure_master(video, moment, spec.layout or "auto", need, progress)
+    master_timing = {"master_cached": False}
+    master_start = time.perf_counter()
+    master = ensure_master(video, moment, spec.layout or "auto", need, progress, timing=master_timing)
+    master_s = time.perf_counter() - master_start
 
     progress(0.42, "planning edit")
     model = _cached_plan(moment, edl, spec, src, video.language or "en")
@@ -458,10 +463,10 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     fps = master.fps
     # full master res so zooms stay sharp (faceless videos are already the output size)
     dec_size = (W, H) if master.frames_from_source else (MW, MH)
+    encoder = video_encoder_args(settings.get("encoder") or "auto", settings.get("video_bitrate") or "10M")
     enc = subprocess.Popen([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
                             "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-", "-i", str(audio_path), "-map", "0:v", "-map", "1:a",
-                            *video_encoder_args(settings.get("encoder") or "auto",
-                                                settings.get("video_bitrate") or "10M"),
+                            *encoder,
                             "-pix_fmt", "yuv420p", "-r", f"{fps}", "-g", f"{int(fps * 2)}", "-c:a", "copy",
                             "-movflags", "+faststart", "-shortest", str(out_path)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     n_frames = int(round(duration * fps))
@@ -579,6 +584,7 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
     elapsed = time.time() - t_start
     log.info("assembled %s (%s, %.1fs) in %.1fs", out_path.name, quality, duration, elapsed)
     return {
+        **master_timing, "master_s": round(master_s, 4), "encoder": encoder[1],
         "duration": duration, "frames": n_frames, "edl": edl.to_json(), "layouts": layouts,
         "face_in_frame": master.face_ok,
         "words": [[w.index, w.text, round(w.start, 3), round(w.end, 3), w.prob] for w in edl.words],

@@ -1,6 +1,11 @@
 """Resource profiles and optional NVIDIA telemetry, without importing GPU libraries."""
 import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass
+
+import psutil
 
 
 @dataclass(frozen=True)
@@ -56,3 +61,57 @@ def gpu_stats() -> list[dict]:
         return parse_gpu_stats(result.stdout)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return []
+
+
+class PeakUsage:
+    """Sample the process tree's RSS and each visible GPU's device-wide memory."""
+    def __init__(self, gpus, interval: float = 0.05):
+        self.interval = interval
+        self.process = psutil.Process()
+        self.rss = 0
+        self.vram: dict[int, int] = {}
+        self.monitor_gpu = bool(gpus)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+
+    def sample_rss(self):
+        total = self.process.memory_info().rss
+        for child in self.process.children(recursive=True):
+            try:
+                total += child.memory_info().rss
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        self.rss = max(self.rss, total)
+
+    def sample(self):
+        next_gpu = 0.0
+        while not self.stop.is_set():
+            self.sample_rss()
+            if self.monitor_gpu and time.monotonic() >= next_gpu:
+                for gpu in gpu_stats():
+                    i = gpu["index"]
+                    self.vram[i] = max(self.vram.get(i, 0), gpu["used_mib"])
+                next_gpu = time.monotonic() + 1
+            self.stop.wait(self.interval)
+
+    def measure(self, operation):
+        self.sample_rss()
+        self.thread.start()
+        try:
+            start = time.perf_counter()
+            result = operation()
+            seconds = time.perf_counter() - start
+        finally:
+            self.stop.set()
+            self.thread.join()
+        self.sample_rss()
+        if sys.platform == "win32":
+            peak_bytes = self.process.memory_info().peak_wset
+        else:
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            peak_bytes = peak if sys.platform == "darwin" else peak * 1024
+        return {"wall_s": seconds, "sampled_peak_tree_rss_mib": round(self.rss / 2**20, 1),
+                "process_lifetime_peak_rss_mib": round(peak_bytes / 2**20, 1),
+                "peak_device_used_mib": self.vram or None, **result}

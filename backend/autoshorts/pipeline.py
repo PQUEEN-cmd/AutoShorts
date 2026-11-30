@@ -17,6 +17,7 @@ from .jobs.queue import JobContext, enqueue, task
 from .media import atomic_output, extract_audio, file_hash, probe, valid_cached_audio
 from .models import Clip, Job, Moment, Source, Video, utcnow
 from .notify import events
+from .studio_metrics import stage as measure_stage
 
 log = logs.get("pipeline")
 
@@ -128,13 +129,21 @@ def _process_video(ctx: JobContext, p: dict) -> None:
             _maybe_progress(vid, lo + (hi - lo) * f, msg or name)
         return prog
 
+    from .gaming import is_gaming
+
+    gaming = is_gaming(src)
+    with measure_stage(ctx, vid, "start", enabled=gaming) as metrics:
+        if gaming:
+            metrics["profile"] = settings.get("performance_mode")
+
     # 1. Download
     from .ingest.download import _has_video
 
     needs_video = src.kind not in ("rss",) and video.url.startswith("http")
     if not video.file_path or not Path(video.file_path).exists() or (needs_video and not _has_video(Path(video.file_path))):
         video = _set(vid, status="downloading", error="")
-        path = download(video, src, stage("downloading", 0.0, 0.2))
+        with measure_stage(ctx, vid, "ingest", enabled=gaming):
+            path = download(video, src, stage("downloading", 0.0, 0.2))
         h = file_hash(path)
         with session() as s:
             dup = s.exec(select(Video).where(Video.content_hash == h, Video.id != vid,
@@ -147,13 +156,14 @@ def _process_video(ctx: JobContext, p: dict) -> None:
                      width=pr.width, height=pr.height, fps=pr.fps, title=video.title or path.stem,
                      description=video.description, channel=video.channel, view_count=video.view_count)
 
-    from .gaming import is_gaming
+    def timed(name, *, sample=False):
+        return measure_stage(ctx, vid, name, enabled=gaming, sample=sample)
 
-    gaming = is_gaming(src)
     # 2. Transcribe (on-device Whisper)
     wav = work / "audio16k.wav"
     if not valid_cached_audio(wav):
-        extract_audio(video.file_path, wav)
+        with timed("extract_audio"):
+            extract_audio(video.file_path, wav)
     transcript_path = work / "transcript.json"
     data = None
     if transcript_path.exists():
@@ -161,6 +171,7 @@ def _process_video(ctx: JobContext, p: dict) -> None:
             data = json.loads(transcript_path.read_text(encoding="utf-8"))
         except (UnicodeError, json.JSONDecodeError):
             log.warning("rebuilding incomplete transcript for video %s", vid)
+    cached_transcript = data is not None
     if data is None:
         _set(vid, status="transcribing")
         from .understand.transcribe import diarize, transcribe
@@ -170,7 +181,10 @@ def _process_video(ctx: JobContext, p: dict) -> None:
 
         llm.unload()
         with atomic_output(transcript_path) as tmp:
-            data = transcribe(wav, tmp, language=lang, progress=stage("transcribing", 0.2, 0.5))
+            with timed("asr", sample=True) as metrics:
+                data = transcribe(wav, tmp, language=lang, progress=stage("transcribing", 0.2, 0.5))
+                metrics.update(data.get("inference") or {})
+                metrics["profile"] = settings.get("performance_mode") if gaming else None
             data = diarize(wav, data)
             from .understand import punctuate
 
@@ -207,14 +221,17 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     from .understand.signals import build_timeline
 
     timeline_path = work / "timeline.json"
-    build_timeline(wav, data, timeline_path)
+    with timed("timeline") as metrics:
+        metrics["asr_cached"] = cached_transcript
+        build_timeline(wav, data, timeline_path)
     video = _set(vid, timeline_path=str(timeline_path))
 
     # 4. Mine moments (local LLM)
     _set(vid, status="mining")
     from .mining.miner import mine
 
-    moments = mine(video, src, stage("finding viral moments", 0.55, 0.95))
+    with timed("mining", sample=True):
+        moments = mine(video, src, stage("finding viral moments", 0.55, 0.95))
     if not moments:
         _set(vid, status="ready", error="no strong moments found")
         events.emit("clips_ready", f"No strong moments in “{video.title[:60]}”", level="warning", video_id=vid)
@@ -234,8 +251,13 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     # 6. Render variants (one heavy job per moment, best first)
     _set(vid, status="rendering", progress=0,
          stage_message=f"{len(moments)} moments found · waiting for the renderer")
-    for rank, m in enumerate(sorted(moments, key=lambda m: -m.final_score)):
-        enqueue("render_moment", {"moment_id": m.id}, priority=-rank, dedupe_key=f"render:{m.id}")
+    with timed("render_plan") as metrics:
+        metrics["moments"] = [m.id for m in moments]
+        for rank, m in enumerate(sorted(moments, key=lambda m: -m.final_score)):
+            payload = {"moment_id": m.id}
+            if gaming and getattr(ctx, "job", None):
+                payload["studio_run_id"] = ctx.job.id
+            enqueue("render_moment", payload, priority=-rank, dedupe_key=f"render:{m.id}")
     ctx.progress(1.0, f"{len(moments)} moments queued for rendering", force=True)
 
 
@@ -327,6 +349,7 @@ def render_moment(ctx: JobContext, p: dict) -> None:
         existing = s.exec(select(Clip).where(Clip.moment_id == moment.id)).all()
     done_variants = {c.variant for c in existing if c.status not in ("failed", "rendering")}
     failures = []
+    reviewable = {c.variant for c in existing if c.qc_passed and c.variant in done_variants}
     for k, spec in enumerate(specs):
         letter = letters[k]
         if letter in done_variants:
@@ -340,7 +363,14 @@ def render_moment(ctx: JobContext, p: dict) -> None:
         clip.meta = {**(moment.meta or {}), "title": moment.title}
         clip.status = "rendering"
         clip = save(clip)
-        result = render_one(clip, moment, video, src, spec, ctx, k / len(specs), (k + 1) / len(specs))
+        with measure_stage(ctx, video.id, "variant", enabled=is_gaming(src), sample=True) as metrics:
+            metrics.update(variant=letter, clip_id=clip.id, moment_id=moment.id)
+            result = render_one(clip, moment, video, src, spec, ctx, k / len(specs), (k + 1) / len(specs))
+            metrics["status"] = result.status
+            if result.status != "failed":
+                metrics.update({k: result.render_stats.get(k) for k in ("master_s", "master_cached", "render_seconds", "encoder")})
+            if result.status == "review":
+                reviewable.add(letter)
         if result.status == "failed":
             failures.append(f"{letter}: {result.error}")
     if failures and ctx.job.attempts < ctx.job.max_attempts:
@@ -353,6 +383,8 @@ def render_moment(ctx: JobContext, p: dict) -> None:
             mm.status = "failed" if failures else "rendered"
             s.add(mm)
             s.commit()
+    with measure_stage(ctx, video.id, "moment_done", enabled=is_gaming(src)) as metrics:
+        metrics.update(moment_id=moment.id, all_reviewable=all(v in reviewable for v in letters[:len(specs)]))
     _finish_video_if_done(video.id)
     if failures:
         raise RuntimeError("Rendering failed: " + " | ".join(failures))

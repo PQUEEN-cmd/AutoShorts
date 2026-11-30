@@ -365,3 +365,31 @@ class BanditArm(SQLModel, table=True):
     beta: float = 1.0
     pulls: int = 0
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+class StageTiming(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    video_id: int = Field(foreign_key="video.id", ondelete="CASCADE", index=True)
+    run_id: int = Field(index=True)
+    job_id: int
+    attempt: int
+    stage: str
+    enqueued_at: datetime
+    queue_wait_s: float | None = None
+    ended_at: datetime
+    wall_s: float
+    outcome: str
+    details: dict = JSONField({})
+
+
+class StyleReview(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    clip_id: int | None = Field(default=None, foreign_key="clip.id", ondelete="SET NULL", unique=True)
+    video_id: int = Field(foreign_key="video.id", ondelete="CASCADE", index=True)
+    variant: str
+    original_start_s: float
+    original_end_s: float
+    edits: dict = JSONField({})
+    verdict: str
+    reviewed_at: datetime = Field(default_factory=utcnow)
+    active_seconds: float = 0.0

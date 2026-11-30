@@ -8,9 +8,6 @@ import math
 import os
 import platform
 import statistics
-import sys
-import threading
-import time
 import wave
 from dataclasses import asdict
 from pathlib import Path
@@ -22,60 +19,7 @@ from . import settings
 from .db import engine, init_db
 from .gaming import AI_COMEDY_VERSION
 from .media import ffmpeg, ffmpeg_bin, load_wav_mono, probe, run, video_encoder_args
-from .performance import PROFILES, gpu_stats
-
-
-class PeakUsage:
-    """Sample the process tree's RSS and each visible GPU's device-wide memory."""
-    def __init__(self, gpus: list[dict]):
-        self.process = psutil.Process()
-        self.rss = 0
-        self.vram: dict[int, int] = {}
-        self.monitor_gpu = bool(gpus)
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.sample, daemon=True)
-
-    def sample_rss(self):
-        total = self.process.memory_info().rss
-        for child in self.process.children(recursive=True):
-            try:
-                total += child.memory_info().rss
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        self.rss = max(self.rss, total)
-
-    def sample(self):
-        next_gpu = 0.0
-        while not self.stop.is_set():
-            self.sample_rss()
-            if self.monitor_gpu and time.monotonic() >= next_gpu:
-                for gpu in gpu_stats():
-                    i = gpu["index"]
-                    self.vram[i] = max(self.vram.get(i, 0), gpu["used_mib"])
-                next_gpu = time.monotonic() + 1
-            self.stop.wait(0.05)
-
-    def measure(self, operation):
-        self.sample_rss()
-        self.thread.start()
-        try:
-            start = time.perf_counter()
-            result = operation()
-            seconds = time.perf_counter() - start
-        finally:
-            self.stop.set()
-            self.thread.join()
-        self.sample_rss()
-        if sys.platform == "win32":
-            peak_bytes = self.process.memory_info().peak_wset
-        else:
-            import resource
-
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            peak_bytes = peak if sys.platform == "darwin" else peak * 1024
-        return {"wall_s": seconds, "sampled_peak_tree_rss_mib": round(self.rss / 2**20, 1),
-                "process_lifetime_peak_rss_mib": round(peak_bytes / 2**20, 1),
-                "peak_device_used_mib": self.vram or None, **result}
+from .performance import PROFILES, PeakUsage, gpu_stats
 
 
 def benchmark(args, work: Path) -> dict:

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from .render.edl import from_ranges
 
-AI_COMEDY_VERSION = "0.1.0.2"
+AI_COMEDY_VERSION = "0.1.0.3"
 
 
 def is_gaming(source) -> bool:
