@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 
-def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str, *, selection_only: bool = False):
+def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str, *, selection_only: bool = False, visual_scan: bool = False):
     # A fresh spawned process and database isolate caches, profiles, queues and owner reviews.
     with tempfile.TemporaryDirectory(prefix="studio-", dir=folder) as home:
         os.environ.update(AUTOSHORTS_HOME=home, HF_HUB_OFFLINE="1")
@@ -38,7 +38,8 @@ def run_profile(source: Path, model: Path, mode: str, folder: Path, context: str
         try:
             settings.update({"performance_mode": mode, "whisper_model": str(model),
                              "llm_backend": "server", "llm_server_url": "http://127.0.0.1:11434/v1",
-                             "auto_schedule_on_approve": False})
+                             "auto_schedule_on_approve": False, "visual_scan_enabled": visual_scan})
+            result["visual_scan_enabled"] = visual_scan
             result["llm_available_at_start"] = llm.available()
             src = save(Source(name="Gaming profile trial", kind="direct_url", url=str(source), niche="gaming",
                               rights_type="own", language="th", watch=False, auto_ingest=False, auto_publish=False))
@@ -92,6 +93,7 @@ def main():
     parser.add_argument("--profile", choices=["both", "eco", "balanced"], default="both")
     parser.add_argument("--start", type=float, default=0)
     parser.add_argument("--seconds", type=float, default=600)
+    parser.add_argument("--visual-scan", action="store_true", help="enable experimental visual proposals")
     parser.add_argument("--context", default="", help="e.g. OBS recording, game open, or idle")
     args = parser.parse_args()
     from .media import ffmpeg, probe
@@ -121,7 +123,8 @@ def main():
                     "tested_media": asdict(probe(sample)), "profiles": modes}
         (folder / "comparison.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         for mode in modes:
-            process = mp.get_context("spawn").Process(target=run_profile, args=(sample, model, mode, folder, args.context))
+            process = mp.get_context("spawn").Process(target=run_profile, args=(sample, model, mode, folder, args.context),
+                                                           kwargs={"visual_scan": args.visual_scan})
             process.start()
             process.join()
             if process.exitcode:

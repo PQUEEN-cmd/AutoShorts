@@ -62,7 +62,9 @@ def run(path: str | Path, stats: dict, moment: Moment, src: Source, words: list[
     monotonic = all(b[2] >= a[2] for a, b in zip(ow, ow[1:]))
     in_range = all(0 <= w[2] <= d + 0.1 for w in ow)
     conf = sum(w[4] for w in ow) / len(ow) if ow else 0
-    results.append(_check("captions_in_sync", bool(ow) and monotonic and in_range and conf >= 0.5,
+    visual_no_speech = gaming and bool((moment.meta or {}).get("visual_candidate")) and not ow and not any(
+        w["s"] < moment.end_s and w["e"] > moment.start_s for w in words)
+    results.append(_check("captions_in_sync", visual_no_speech or (bool(ow) and monotonic and in_range and conf >= 0.5),
                           f"{len(ow)} words, avg confidence {conf:.2f}"))
 
     first = stats.get("first_word_at")

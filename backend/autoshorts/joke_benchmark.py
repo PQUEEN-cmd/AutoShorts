@@ -137,7 +137,7 @@ def score(jokes, ranked):
             "unmatched_ai": [dict(rank=k + 1, **p) for k, p in enumerate(picks) if k not in used]}
 
 
-def run_split(folder, output, model, profile, split):
+def run_split(folder, output, model, profile, split, visual_scan=False):
     from .studio_trial import run_profile
 
     lock = read_json(folder / "reference.json")
@@ -161,7 +161,7 @@ def run_split(folder, output, model, profile, split):
         dest = output / day
         dest.mkdir()
         worker = mp.get_context("spawn").Process(target=run_profile,
-            args=(paths[day], model.resolve(), profile, dest, "owner joke benchmark"), kwargs={"selection_only": True})
+            args=(paths[day], model.resolve(), profile, dest, "owner joke benchmark"), kwargs={"selection_only": True, "visual_scan": visual_scan})
         worker.start()
         worker.join()
         if worker.exitcode != 0:
@@ -177,7 +177,7 @@ def run_split(folder, output, model, profile, split):
         group = [d for d in details if d["kind"] == kind]
         by_kind[kind] = {"hits": sum(d["result"] == "hit" for d in group), "labelled": len(group)}
     report = {"dataset_sha256": lock["dataset_sha256"], "studio_version": trial["studio_version"],
-              "model": model.name, "profile": profile, "split": split, "top_k": TOP_K, "min_iou": MIN_IOU,
+              "model": model.name, "profile": profile, "visual_scan_enabled": visual_scan, "split": split, "top_k": TOP_K, "min_iou": MIN_IOU,
               "hits": hits, "labelled": total, "recall_at_5": hits / total if total else None,
               "by_kind": by_kind, "recordings": results}
     fields = ["day", *FIELDS, "result", "rank", "iou", "ai_start_s", "ai_end_s", "start_delta_s", "end_delta_s"]
@@ -201,6 +201,7 @@ def main(argv=None):
     trial.add_argument("--split", choices=("dev", "holdout"), default="dev")
     trial.add_argument("--model-dir", type=Path, required=True)
     trial.add_argument("--profile", choices=("eco", "balanced"), default="eco")
+    trial.add_argument("--visual-scan", action="store_true")
     trial.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -210,7 +211,7 @@ def main(argv=None):
         elif args.action == "seal":
             print(f"Sealed dataset {seal(args.dataset)}")
         else:
-            report = run_split(args.dataset, args.output, args.model_dir, args.profile, args.split)
+            report = run_split(args.dataset, args.output, args.model_dir, args.profile, args.split, args.visual_scan)
             print(f"{args.split}: {report['hits']}/{report['labelled']} labelled jokes matched. See {args.output}")
     except (OSError, ValueError, csv.Error, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")

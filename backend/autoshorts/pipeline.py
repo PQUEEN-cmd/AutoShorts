@@ -212,8 +212,10 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         with atomic_output(transcript_path) as tmp:
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         video = _set(vid, transcript_path=str(transcript_path), language=data.get("language", ""))
-    if len(data.get("words", [])) < 40:
-        _set(vid, status="skipped", error="Gaming V0.1 requires speech; visual-only mining is not implemented" if gaming else "almost no speech found")
+    sparse = len(data.get("words", [])) < 40
+    visual_enabled = gaming and bool(settings.get("visual_scan_enabled"))
+    if sparse and not visual_enabled:
+        _set(vid, status="skipped", error="Enable experimental visual scan for speech-sparse gaming footage" if gaming else "almost no speech found")
         return
 
     # 3. Understand
@@ -231,7 +233,15 @@ def _process_video(ctx: JobContext, p: dict) -> None:
     from .mining.miner import mine
 
     with timed("mining", sample=True):
-        moments = mine(video, src, stage("finding viral moments", 0.55, 0.95))
+        moments = [] if sparse else mine(video, src, stage("finding viral moments", 0.55, 0.85 if visual_enabled else 0.95))
+    if visual_enabled:
+        from .visual_scan import mine_visual
+
+        ctx.progress(0.86, "scanning visual motion (experimental)")
+        with timed("visual_scan", sample=True) as metrics:
+            extra = mine_visual(video, moments, data["words"], check_cancel=ctx.check_canceled)
+            metrics["candidates"] = len(extra)
+            moments.extend(extra)
     if not moments:
         _set(vid, status="ready", error="no strong moments found")
         events.emit("clips_ready", f"No strong moments in “{video.title[:60]}”", level="warning", video_id=vid)
