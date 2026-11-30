@@ -237,6 +237,10 @@ def mine(video: Video, src: Source, progress: Callable[[float, str], None]) -> l
     if not windows:
         return []
     k = int(settings.get("llm_candidates_per_video"))
+    if gaming:
+        from ..performance import profile
+
+        k = max(2, min(k, profile(settings.get("performance_mode")).candidates))
     use_llm = llm.available()
     scouted = _llm_scout(sents, video.title, src.niche, min_s, max_s, progress) if use_llm else []
     # LLM-scouted arcs first (they read like an editor's picks), then the best heuristic windows.

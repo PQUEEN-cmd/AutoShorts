@@ -21,6 +21,8 @@ DEFAULTS: dict[str, Any] = {
     "llm_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
     "llm_fast_model": "mlx-community/Qwen3.5-9B-MLX-4bit",
     "llm_enabled": True,
+    "performance_mode": "balanced",  # eco | balanced | maximum
+    "pause_heavy_jobs": False,       # stop claiming new heavy jobs, not running jobs
     # Transcription
     "whisper_model": "mlx-community/whisper-large-v3-turbo",
     "hf_token": "",                       # pyannote diarization

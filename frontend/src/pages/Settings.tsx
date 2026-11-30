@@ -68,6 +68,11 @@ export default function Settings() {
                 <Field label="Model name" hint="e.g. qwen3:8b in Ollama"><input className="input" value={s.llm_server_model || ""} onChange={str("llm_server_model")} /></Field>
               </div>
             )}
+            <Field label="Performance mode" hint="Eco/Balanced limit concurrent worker jobs and LLM requests; Gaming candidate and render limits also apply.">
+              <select className="input" value={s.performance_mode || "balanced"} onChange={str("performance_mode")}>
+                <option value="eco">Eco — lower memory</option><option value="balanced">Balanced — recommended</option><option value="maximum">Maximum — higher workload</option>
+              </select></Field>
+            <Toggle checked={!!s.pause_heavy_jobs} onChange={(v) => set("pause_heavy_jobs", v)} label="Pause new heavy jobs (current job finishes)" />
             <Field label="Free memory after idle (minutes)" hint="Unloads AI models when nothing is running, to save RAM and battery. 0 keeps them loaded.">
               <input type="number" min={0} className="input" value={s.unload_idle_minutes ?? 3} onChange={num("unload_idle_minutes")} /></Field>
             <p className="text-xs text-mute"><Download size={11} className="inline" /> Models download automatically on first use. ✓ = already on this machine.</p>

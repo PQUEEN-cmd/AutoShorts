@@ -108,7 +108,8 @@ def _load(name: str):
 
 def unload() -> None:
     if backend() == "server":
-        _server_unload()
+        with _lock:
+            _server_unload()
         return
     with _lock:
         if _state["model"] is None:
@@ -269,7 +270,10 @@ def complete_many(items: list[tuple[str, str]], *, max_tokens: int = 1500, tempe
     if backend() == "server":
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        from .performance import profile
+
+        parallel = profile(settings.get("performance_mode")).llm_parallel
+        with _lock, ThreadPoolExecutor(max_workers=min(parallel, len(items))) as pool:
             return list(pool.map(lambda it: _strip_thinking(_server_complete(it[0], it[1], max_tokens, temperature,
                                                                               json_mode)), items))
     from mlx_lm import batch_generate

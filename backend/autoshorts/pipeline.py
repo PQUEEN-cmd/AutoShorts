@@ -160,6 +160,9 @@ def _process_video(ctx: JobContext, p: dict) -> None:
         from .understand.transcribe import diarize, transcribe
 
         lang = "th" if gaming and (src.language or "auto") == "auto" else (None if (src.language or "auto") == "auto" else src.language)
+        from . import llm
+
+        llm.unload()
         data = transcribe(wav, transcript_path, language=lang, progress=stage("transcribing", 0.2, 0.5))
         data = diarize(wav, data)
         from .understand import punctuate
@@ -307,7 +310,11 @@ def render_moment(ctx: JobContext, p: dict) -> None:
     if moment is None or video is None:
         return
     rights.require(src)
-    specs = plan_variants(moment)
+    from .gaming import is_gaming
+    from .performance import profile
+
+    cap = profile(settings.get("performance_mode")).variants
+    specs = plan_variants(moment, n=max(1, min(int(settings.get("variants_per_moment") or 3), cap))) if is_gaming(src) else plan_variants(moment)
     letters = "ABCDEFGH"
     with session() as s:
         existing = s.exec(select(Clip).where(Clip.moment_id == moment.id)).all()

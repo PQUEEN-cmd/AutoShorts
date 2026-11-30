@@ -63,34 +63,53 @@ def _mlx_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict
 _fw_cache: dict = {}
 
 
-def _fw_model(name: str):
-    """faster-whisper on the GPU when there is one (CUDA, float16), otherwise CPU int8."""
+def _fw_model(name: str, force_cpu: bool = False):
+    """Select a supported compute type; keep only the current model cached."""
     from faster_whisper import WhisperModel
 
-    if name not in _fw_cache:
-        try:
-            import ctranslate2
+    from ..performance import profile
 
-            cuda = ctranslate2.get_cuda_device_count() > 0
-        except Exception:
-            cuda = False
+    try:
+        import ctranslate2
+
+        cuda = not force_cpu and ctranslate2.get_cuda_device_count() > 0
+        compute = profile(settings.get("performance_mode")).whisper_compute if cuda else "int8"
+        if cuda and compute not in ctranslate2.get_supported_compute_types("cuda"):
+            compute = "float16"
+    except Exception:
+        cuda, compute = False, "int8"
+    device = "cuda" if cuda else "cpu"
+    key = (name, device, compute)
+    if key not in _fw_cache:
         _fw_cache.clear()
-        _fw_cache[name] = WhisperModel(name, device="cuda" if cuda else "cpu",
-                                       compute_type="float16" if cuda else "int8")
-    return _fw_cache[name]
+        gc.collect()
+        _fw_cache[key] = WhisperModel(name, device=device, compute_type=compute)
+    return _fw_cache[key]
 
 
 def _faster_transcribe(chunk: np.ndarray, model: str, language: str | None) -> dict:
 
     name = "large-v3-turbo" if "turbo" in model else "small"
-    wm = _fw_model(name)
-    segments, info = wm.transcribe(chunk, word_timestamps=True, language=language, condition_on_previous_text=False)
-    segs = []
-    for s in segments:
-        segs.append({"start": s.start, "end": s.end, "text": s.text,
-                     "words": [{"word": w.word, "start": w.start, "end": w.end, "probability": w.probability}
-                               for w in (s.words or [])]})
-    return {"language": info.language, "segments": segs}
+    from ..performance import is_oom
+
+    def run(force_cpu: bool) -> dict:
+        wm = _fw_model(name, force_cpu=force_cpu)
+        segments, info = wm.transcribe(chunk, word_timestamps=True, language=language, condition_on_previous_text=False)
+        segs = []
+        for s in segments:
+            segs.append({"start": s.start, "end": s.end, "text": s.text,
+                         "words": [{"word": w.word, "start": w.start, "end": w.end, "probability": w.probability}
+                                   for w in (s.words or [])]})
+        return {"language": info.language, "segments": segs}
+
+    try:
+        return run(False)
+    except (RuntimeError, MemoryError) as exc:
+        if not is_oom(exc):
+            raise
+        log.warning("Whisper memory exhausted; retrying this chunk on CPU int8")
+    _release()
+    return run(True)
 
 
 def _engine():
@@ -138,6 +157,14 @@ def allowed_language(detected: str | None) -> str:
 
 def transcribe(wav_path: str | Path, out_path: str | Path, language: str | None = None,
                progress: Callable[[float, str], None] | None = None) -> dict:
+    try:
+        return _transcribe(wav_path, out_path, language, progress)
+    finally:
+        _release()
+
+
+def _transcribe(wav_path: str | Path, out_path: str | Path, language: str | None,
+                progress: Callable[[float, str], None] | None) -> dict:
     audio, sr = load_wav_mono(wav_path)
     if sr != 16000:
         raise ValueError("expected 16 kHz audio")
@@ -171,7 +198,6 @@ def transcribe(wav_path: str | Path, out_path: str | Path, language: str | None 
     data = {"language": detected or "en", "duration": len(audio) / sr, "words": words,
             "sentences": build_sentences(words)}
     Path(out_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    _release()
     if progress:
         progress(1.0, f"transcribed {len(words)} words")
     return data
