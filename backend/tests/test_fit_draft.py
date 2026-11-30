@@ -55,3 +55,26 @@ def test_requested_nvenc_falls_back_to_software(monkeypatch):
     monkeypatch.setattr(media, "encoders", lambda: {"libx264", "h264_nvenc"})
     monkeypatch.setattr(media, "encoder_works", lambda _: False)
     assert media.video_encoder_args("nvenc")[1] == "libx264"
+
+
+@pytest.mark.parametrize("software_ok", [True, False])
+def test_graph_retries_software_after_runtime_nvenc_failure(monkeypatch, software_ok):
+    calls = []
+    def assemble(master, segment, audio_path, out, frames, encoder, progress):
+        calls.append(encoder[1])
+        if encoder[1] == "h264_nvenc" or not software_ok:
+            raise fit_draft.FitGraphError("encoder rejected frame size")
+
+    monkeypatch.setattr(fit_draft, "render_fit", assemble)
+    monkeypatch.setattr(fit_draft, "video_encoder_args", lambda *_: ["-c:v", "libx264"])
+    ok, encoder, reason = fit_draft.try_render_fit(None, None, None, None, 30, ["-c:v", "h264_nvenc"], "10M", None)
+    assert calls == ["h264_nvenc", "libx264"]
+    assert ok == software_ok and encoder[1] == "libx264" and "h264_nvenc" in reason
+
+
+def test_cancel_does_not_retry_the_graph(monkeypatch):
+    def cancel(*_):
+        raise InterruptedError("owner canceled")
+    monkeypatch.setattr(fit_draft, "render_fit", cancel)
+    with pytest.raises(InterruptedError):
+        fit_draft.try_render_fit(None, None, None, None, 30, ["-c:v", "h264_nvenc"], "10M", None)

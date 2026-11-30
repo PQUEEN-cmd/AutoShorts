@@ -322,13 +322,14 @@ def _prepare_previews(video_id: int, moments: list[Moment], run_id: int | None) 
     # Freeze only the primary variant. Previewing needs neither the edit LLM nor
     # a master. A retry must not turn an already selected moment back into a draft.
     plans = {m.id: asdict(plan_variants(m, n=1)[0]) for m in moments}
+    cut_settings = {"jump_cuts": bool(settings.get("jump_cuts")), "max_pause_s": float(settings.get("max_pause_s"))}
     with session() as s:
         for mid, spec in plans.items():
             m = s.get(Moment, mid)
             if m is None or "preview_spec" in (m.meta or {}):
                 continue
             m.status = "preview"
-            m.meta = {**(m.meta or {}), "preview_spec": spec, "studio_run_id": run_id}
+            m.meta = {**(m.meta or {}), "preview_spec": spec, "preview_cut_settings": cut_settings, "studio_run_id": run_id}
             s.add(m)
         v = s.get(Video, video_id)
         v.status, v.progress, v.error = "ready", 1.0, ""

@@ -374,8 +374,10 @@ def edit_decisions(transcript: dict, moment: Moment, spec: RenderSpec, gaming: b
         duration = float(transcript["duration"])
         edl = build_gaming_edl(words, max(0.0, start), min(end, duration), duration)
     else:
-        edl = E.build(words, start, end, jump_cuts=bool(settings.get("jump_cuts")),
-                      max_pause=float(settings.get("max_pause_s")), cold_open=cold, alt_zoom=1.0,
+        cut_settings = (moment.meta or {}).get("preview_cut_settings")
+        get_cut = cut_settings.get if cut_settings else settings.get
+        edl = E.build(words, start, end, jump_cuts=bool(get_cut("jump_cuts")),
+                      max_pause=float(get_cut("max_pause_s")), cold_open=cold, alt_zoom=1.0,
                       exclude=(moment.meta or {}).get("drop") or None)
     return edl
 
@@ -501,30 +503,20 @@ def render(video: Video, src: Source, moment: Moment, spec: RenderSpec, out_path
                  and bool(master.track) and all(row[1] == "fit" for row in master.track))
     graph_warning = ""
     if fit_graph:
-        from ..media import HW_ENCODERS
-        from .fit_draft import FitGraphError, render_fit
+        from .fit_draft import try_render_fit
 
-        try:
-            try:
-                render_fit(master, edl.segments[0], audio_path, out_path, n_frames, encoder, progress)
-            except FitGraphError as exc:
-                if encoder[1] not in HW_ENCODERS:
-                    raise
-                graph_warning = f"{encoder[1]} failed: {exc}"
-                encoder = video_encoder_args("x264", settings.get("video_bitrate") or "10M")
-                render_fit(master, edl.segments[0], audio_path, out_path, n_frames, encoder, progress)
-        except FitGraphError as exc:
-            log.warning("fit graph failed, retrying with the reference compositor: %s", exc)
-            graph_warning = f"{graph_warning} {exc}".strip()
-            fit_graph = False
+        fit_graph, encoder, graph_warning = try_render_fit(master, edl.segments[0], audio_path, out_path,
+                                                           n_frames, encoder, settings.get("video_bitrate") or "10M", progress)
+        if not fit_graph:
+            log.warning("retrying with the reference compositor: %s", graph_warning)
 
     if fit_graph:
         layouts["fit"] = n_frames
         last_caption_y = float(text["caption_y"]) if text.get("caption_y") is not None else 0.71
         y_track = [[round(i / fps, 2), round(last_caption_y, 3), "fit"] for i in range(0, n_frames, 3)]
-        rd = FrameReader(str(out_path), 0, fps, (W, H))
+        ti = min(n_frames - 1, math.ceil(thumb_t * fps))
+        rd = FrameReader(str(out_path), ti / fps, fps, (W, H))
         try:
-            ti = min(n_frames - 1, math.ceil(thumb_t * fps))
             clean_thumb = rd.get(ti / fps).copy()
         finally:
             rd.close()

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ..media import atomic_output, ffmpeg_bin, ffprobe_bin, run
+from ..media import HW_ENCODERS, atomic_output, ffmpeg_bin, ffprobe_bin, run, video_encoder_args
 from .overlays import H, W
 
 
@@ -46,3 +46,18 @@ def render_fit(master, segment, audio_path: Path, out: Path, frames: int, encode
                        "-of", "default=nw=1:nk=1", str(temp)], check=False)
         if checked.returncode or checked.stdout.strip() != str(frames):
             raise FitGraphError(f"Expected {frames} frames, got {checked.stdout.strip()!r}")
+
+
+def try_render_fit(master, segment, audio_path, out, frames, encoder, bitrate, progress):
+    """Return the selected encoder and diagnostics; cancellation or other exceptions propagate."""
+    errors = []
+    for _ in range(2):
+        try:
+            render_fit(master, segment, audio_path, out, frames, encoder, progress)
+            return True, encoder, " | ".join(errors)
+        except FitGraphError as exc:
+            errors.append(f"{encoder[1]}: {exc}")
+            if encoder[1] not in HW_ENCODERS:
+                break
+            encoder = video_encoder_args("x264", bitrate)
+    return False, encoder, " | ".join(errors)

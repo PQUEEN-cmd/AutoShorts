@@ -41,6 +41,9 @@ def test_source_preview_and_selective_render(tmp_path, monkeypatch, niche):
             assert plan["words"][0][2] == pytest.approx(0.2)
         else:
             assert len(plan["segments"]) >= 2
+            get_setting = pipeline.settings.get
+            monkeypatch.setattr(pipeline.settings, "get", lambda key, *args: False if key == "jump_cuts" else get_setting(key, *args))
+            assert routes.moment_preview(chosen.id, db)["segments"] == plan["segments"]
         assert plan["source_url"] == f"/api/videos/{video.id}/source"
         assert routes.preview_source(video.id, db).path == media
         assert not db.exec(select(Clip).where(Clip.video_id == video.id)).all()
